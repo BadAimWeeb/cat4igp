@@ -18,19 +18,92 @@ This will attempt to address those drawbacks.
 
 ### Install the client
 
-Install `cat4igp-client` from the signed feed for your distribution. Verify the
-repository signing key with your operator before trusting it; keep signature
-checks enabled.
+Run the commands for your distribution as root, from a temporary directory with
+`curl` and CA certificates installed. Stop if any command fails. Keep your
+existing distro repositories enabled for dependencies.
 
-| Distribution | Feed | Install |
-| --- | --- | --- |
-| Debian 13 | `https://c4i-repo.badaimweeb.me/debian` (`trixie main`) | `apt-get update && apt-get install cat4igp-client` |
-| Alpine 3.24 | `https://c4i-repo.badaimweeb.me/alpine/v3.24` | `apk update && apk add cat4igp-client` |
-| Arch Linux | `https://c4i-repo.badaimweeb.me/arch/$arch` (`[cat4igp]`, `SigLevel = Required`) | `pacman -Syu cat4igp/cat4igp-client` |
-| OpenWrt 25.12.5 | `https://c4i-repo.badaimweeb.me/openwrt/25.12.5/<arch>/packages.adb` (`x86_64` or `aarch64_generic`, matching firmware) | `apk update && apk add cat4igp-client` |
+```sh
+base=https://c4i-repo.badaimweeb.me
+```
+
+#### Debian 13 and Arch Linux: verify the signing key
+
+Download the key and verify its full primary fingerprint with `gpg` before
+adding it to either package manager:
+
+```sh
+fingerprint=0A3A92B11675869A38444468E30E8532D99E7AEB
+curl -fsS "$base/keys/cat4igp.asc" -o cat4igp.asc &&
+  gpg --batch --with-colons --show-keys cat4igp.asc |
+  awk -F: -v expected="$fingerprint" '
+    $1 == "pub" { count++; primary = 1 }
+    $1 == "fpr" && primary { fingerprint = $10; primary = 0 }
+    END { exit !(count == 1 && fingerprint == expected) }
+  '
+```
+
+#### Debian 13
+
+```sh
+install -d -m 0755 /etc/apt/keyrings &&
+  install -m 0644 cat4igp.asc /etc/apt/keyrings/cat4igp.asc &&
+  printf 'deb [signed-by=/etc/apt/keyrings/cat4igp.asc] %s/debian trixie main\n' "$base" \
+    > /etc/apt/sources.list.d/cat4igp.list &&
+  apt-get update -o APT::Update::Error-Mode=any && apt-get install cat4igp-client
+```
+
+#### Arch Linux (x86-64)
+
+```sh
+pacman-key --add cat4igp.asc && pacman-key --lsign-key "$fingerprint"
+```
+
+Add this section once to `/etc/pacman.conf`, then run
+`pacman -Syu cat4igp/cat4igp-client`:
+
+```ini
+[cat4igp]
+SigLevel = Required
+Server = https://c4i-repo.badaimweeb.me/arch/$arch
+```
+
+#### Alpine 3.24
+
+```sh
+curl -fsS "$base/keys/cat4igp-alpine.rsa.pub" -o cat4igp-alpine.rsa.pub &&
+  printf '%s\n' '3986352d31ee1c327aaf876437cfccb240a59e93a0c89165073f31eb0df959f6  cat4igp-alpine.rsa.pub' |
+  sha256sum -c - && install -m 0644 cat4igp-alpine.rsa.pub /etc/apk/keys/
+```
+
+Add `https://c4i-repo.badaimweeb.me/alpine/v3.24` once to
+`/etc/apk/repositories`, then run `apk update && apk add cat4igp-client`.
+
+#### OpenWrt 25.12.5
+
+Use only on matching firmware: x86/64 (`x86_64`) or armsr/armv8
+(`aarch64_generic`). Unlike Alpine, OpenWrt needs the full index URL.
+
+```sh
+curl -fsS "$base/keys/cat4igp-openwrt.pem.pub" -o cat4igp-openwrt.pem.pub &&
+  printf '%s\n' '42c1391d628523162fbe22e01c6ae5a071401b5a4150d15f953a297924ba42f1  cat4igp-openwrt.pem.pub' |
+  sha256sum -c - && cp cat4igp-openwrt.pem.pub /etc/apk/keys/
+```
+
+```sh
+arch=$(apk --print-arch)
+case "$arch" in
+  x86_64|aarch64_generic)
+    printf '%s/openwrt/25.12.5/%s/packages.adb\n' "$base" "$arch" \
+      > /etc/apk/repositories.d/cat4igp.list &&
+      apk update && apk add cat4igp-client ;;
+  *) printf 'Unsupported OpenWrt architecture: %s\n' "$arch" >&2; false ;;
+esac
+```
+
+#### Portable downloads and enrollment
 
 Portable x86-64 and ARM64 Linux binaries are available in the [signed download
-directory](https://c4i-repo.badaimweeb.me/portable/v0.1.0/SHA256SUMS) and on
+directory](https://c4i-repo.badaimweeb.me/portable/v0.1.1/SHA256SUMS) and on
 [GitHub Releases](https://github.com/BadAimWeeb/cat4igp/releases).
 
 Packages do not start the service automatically. Review `/etc/cat4igp/client.toml`,
@@ -38,6 +111,12 @@ then start `cat4igp-client` with `systemctl`, `rc-service`, or
 `/etc/init.d/cat4igp-client start` on OpenWrt. With the service running, enroll
 using `cat4igp-client register-bundle --bundle /secure/enrollment.json` and a
 trusted bundle from your operator.
+
+Clients built with DNS bootstrap support accept `/dns4` and `/dns6` controller
+addresses in trusted bundles, alongside `/ip4` and `/ip6`. The controller must
+still match the bundle's pinned peer ID and signing key. Updated clients pull
+their first snapshot after enrollment without a service restart; check `status`
+for the controller snapshot age.
 
 ### Controller
 

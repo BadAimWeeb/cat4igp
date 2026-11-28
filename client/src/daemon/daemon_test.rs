@@ -510,23 +510,15 @@ async fn ipc_process_child() {
             ));
             println!("IPC_READY");
             std::io::stdout().flush().unwrap();
-            while daemon
-                .server_config
-                .lock()
-                .await
-                .as_ref()
-                .is_none_or(|config| config.control_node_id.is_none())
-            {
+            // Observe the background pull without manually starting or syncing it.
+            loop {
                 interval.tick().await;
+                if matches!(client.send_request(DaemonRequest::Status).await.unwrap(),
+                    DaemonResponse::Status { controller_snapshot_age_seconds: Some(_), .. }) {
+                    break;
+                }
             }
-            // Completion is published before RegisterBundle finishes starting its swarm.
-            drop(daemon.control_sync.lock().await);
-            // Executes real signed snapshot pull, endpoint answering and actuator reconciliation.
-            // Empty topology requires neither external STUN nor privileged tunnel setup.
-            daemon.sync_control_snapshot().await.unwrap();
-            assert!(matches!(daemon.handle_status().await, DaemonResponse::Status { controller_snapshot_age_seconds: Some(_), .. }));
             assert_eq!(daemon.memory.wireguard_len().await, 0);
-            assert!(daemon.memory.get_last_poll_error().await.is_none());
             println!("IPC_SYNCED");
             std::io::stdout().flush().unwrap();
             std::future::pending::<()>().await;

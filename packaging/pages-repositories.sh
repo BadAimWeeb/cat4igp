@@ -140,3 +140,5 @@ done
 )
 chmod -R a+rX "$site/debian" "$site/alpine" "$site/openwrt" "$site/arch" "$site/portable"
 touch "$site/.nojekyll"
+sed -e "s/@TAG@/$tag/g" -e "s/@VERSION@/${tag#v}/g" \
+    "$(dirname "${BASH_SOURCE[0]}")/pages-index.html" > "$site/index.html"

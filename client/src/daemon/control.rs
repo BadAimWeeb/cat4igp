@@ -127,7 +127,8 @@ pub fn start(
         .ok_or_else(|| "private control network key is not configured".to_string())?
         .parse()
         .map_err(|_| "invalid private control network key".to_string())?;
-    let transport = tcp::tokio::Transport::new(tcp::Config::default())
+    let transport = libp2p::dns::tokio::Transport::system(tcp::tokio::Transport::new(tcp::Config::default()))
+        .map_err(|error| format!("initializing controller DNS resolver: {error}"))?
         .and_then(move |socket, _| PnetConfig::new(private_network_key).handshake(socket))
         .upgrade(Version::V1)
         .authenticate(noise::Config::new(&keypair).map_err(|error| error.to_string())?)
@@ -362,7 +363,8 @@ async fn request_to(
         .ok_or_else(|| "private control network key is not configured".to_string())?
         .parse()
         .map_err(|_| "invalid private control network key".to_string())?;
-    let transport = tcp::tokio::Transport::new(tcp::Config::default())
+    let transport = libp2p::dns::tokio::Transport::system(tcp::tokio::Transport::new(tcp::Config::default()))
+        .map_err(|error| format!("initializing controller DNS resolver: {error}"))?
         .and_then(move |socket, _| PnetConfig::new(private_network_key).handshake(socket))
         .upgrade(Version::V1)
         .authenticate(noise::Config::new(&keypair).map_err(|error| error.to_string())?)

@@ -117,7 +117,7 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
             let _ = self.0.wait();
         }
     }
-    async fn child(directory: &std::path::Path, hostname: &str) -> Process {
+    async fn child(directory: &std::path::Path, hostname: &str) -> (Process, tokio::sync::oneshot::Receiver<()>) {
         let mut child = Process(
             Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -128,6 +128,7 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
                 ])
                 .env("CAT4IGP_IPC_CHILD", directory)
                 .env("HOSTNAME", hostname)
+                .env("CAT4IGP_IPC_RUN", "true")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
@@ -135,7 +136,9 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
         );
         let stdout = child.0.stdout.take().unwrap();
         let (ready, waiting) = tokio::sync::oneshot::channel();
-        let reader = std::thread::spawn(move || {
+        let (synced, sync_result) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut ready = Some(ready);
             let mut reader = std::io::BufReader::new(stdout.take(8192));
             let mut bytes = Vec::new();
             for _ in 0..8 {
@@ -145,7 +148,9 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
                 }
                 assert!(bytes.len() <= 8192);
                 if bytes == b"IPC_READY\n" {
-                    let _ = ready.send(());
+                    let _ = ready.take().unwrap().send(());
+                } else if bytes == b"IPC_SYNCED\n" {
+                    let _ = synced.send(());
                     return;
                 }
             }
@@ -154,8 +159,7 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
             .await
             .unwrap()
             .unwrap();
-        reader.join().unwrap();
-        child
+        (child, sync_result)
     }
     tokio::time::timeout(Duration::from_secs(45), async {
         let directory = tempfile::TempDir::new().unwrap();
@@ -168,6 +172,7 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
             .collect();
         let psk = format!("/key/swarm/psk/1.0.0/\n/base16/\n{}", "12".repeat(32));
         let (mut swarm, address) = wire_server(&authority, psk.parse().unwrap()).await;
+        let address = address.to_string().replacen("/ip4/127.0.0.1/", "/dns4/localhost/", 1);
         let bundle = serde_json::to_string(&EnrollmentBundle {
             version: CONTROL_PROTOCOL_VERSION,
             network_id: "default".into(),
@@ -192,13 +197,14 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
         let responder = tokio::spawn(async move {
             let mut committed = Some(committed);
             let mut replayed = Some(replayed);
+            let mut recipient: Option<String> = None;
             loop {
                 if let libp2p::swarm::SwarmEvent::Behaviour(
                     ControlBehaviourEvent::RequestResponse(request_response::Event::Message {
                         peer,
                         message:
                             request_response::Message::Request {
-                                request: ControlRequest::Enroll(request),
+                                request,
                                 channel,
                                 ..
                             },
@@ -206,6 +212,26 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
                     }),
                 ) = swarm.select_next_some().await
                 {
+                    let request = match request {
+                        ControlRequest::Enroll(request) => request,
+                        request => {
+                            let response = match request {
+                                ControlRequest::Features(_) => ControlResponse::Features(FeatureSupport::default()),
+                                ControlRequest::Snapshot => {
+                                    let issued = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+                                    let snapshot = TopologySnapshot { node_id: 42, revision: 7, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None };
+                                    ControlResponse::SnapshotEnvelope(seal_topology_snapshot(&authority, recipient.as_deref().unwrap(), MessageMeta {
+                                        message_id: "a".repeat(32), network_id: "default".into(), recipient_node_id: 42,
+                                        issued_at_ms: issued, expires_at_ms: issued + 10_000, topology_revision: 7,
+                                    }, &snapshot).unwrap())
+                                }
+                                _ => panic!("unexpected control request"),
+                            };
+                            swarm.behaviour_mut().request_response.send_response(channel, response).unwrap();
+                            continue;
+                        }
+                    };
+                    recipient = Some(request.client_encryption_key.clone());
                     assert_eq!(request.request_id, peer.to_string());
                     let fingerprint = serde_json::to_value((&peer, &request)).unwrap();
                     if let Some(committed) = committed.take() {
@@ -245,7 +271,7 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
                 }
             }
         });
-        let mut first = child(directory.path(), "original-name").await;
+        let (mut first, _) = child(directory.path(), "original-name").await;
         let first_bundle = bundle.clone();
         let first_directory = directory.path().to_path_buf();
         let attempt = tokio::spawn(async move { ipc(first_directory, first_bundle).await });
@@ -267,7 +293,7 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
             attempt.await.unwrap().is_err(),
             "lost result must not report success"
         );
-        let _second = child(directory.path(), "different-name").await;
+        let (_second, synced) = child(directory.path(), "different-name").await;
         assert_eq!(secret(directory.path()), original_secret);
         assert_eq!(
             serde_json::to_value(crate::config::ServerConfig::load(directory.path()).unwrap())
@@ -285,6 +311,7 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
         );
         ipc(directory.path().to_path_buf(), bundle).await.unwrap();
         replay.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), synced).await.expect("snapshot before periodic poll").unwrap();
         let after = crate::config::ServerConfig::load(directory.path()).unwrap();
         assert_eq!(after.control_node_id, Some(42));
         assert_eq!(after.topology_revision, 7);

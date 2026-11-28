@@ -1,6 +1,6 @@
 [package]
 name = "cat4igp-client"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 
@@ -26,7 +26,7 @@ libc = "0.2"
 cat4igp-shared = { workspace = true }
 cat4igp-libfec = { workspace = true }
 base32 = "0.5.1"
-libp2p = { workspace = true }
+libp2p = { workspace = true, features = ["dns"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 rand08 = { package = "rand", version = "0.8" }
 

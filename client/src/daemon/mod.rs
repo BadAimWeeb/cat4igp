@@ -36,6 +36,7 @@ pub struct Daemon {
     secret: SharedSecret,
     memory: Arc<daemon_memory::DaemonMemory>,
     control_sync: Arc<Mutex<()>>,
+    control_wake: Arc<tokio::sync::Notify>,
     control_plane: Arc<std::sync::Mutex<Option<control::ControlPlane>>>,
     refresh_state: Arc<Mutex<refresh::Store>>,
     last_controller_snapshot: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
@@ -158,6 +159,7 @@ impl Daemon {
             secret,
             memory: Arc::new(daemon_memory::DaemonMemory::new(cfg_clone)),
             control_sync: Arc::new(Mutex::new(())),
+            control_wake: Arc::new(tokio::sync::Notify::new()),
             control_plane: Arc::new(std::sync::Mutex::new(None)),
             last_controller_snapshot: Arc::new(std::sync::Mutex::new(None)),
             refresh_state: Arc::new(Mutex::new(refresh_state)),
@@ -325,10 +327,7 @@ impl Daemon {
         let mut server_config = self.server_config.lock().await;
         *server_config = Some(config);
         drop(server_config);
-        if let Err(error) = self.start_control_plane().await {
-            eprintln!("[daemon] control plane start failed: {error}");
-            self.memory.set_last_poll_error(Some(error)).await;
-        }
+        self.control_wake.notify_one();
 
         DaemonResponse::Ok(Some("Registration successful".to_string()))
     }
@@ -730,6 +729,7 @@ impl Daemon {
             // do not clone memory! clone the Arc instead
             memory: Arc::clone(&self.memory),
             control_sync: Arc::clone(&self.control_sync),
+            control_wake: Arc::clone(&self.control_wake),
             control_plane: Arc::clone(&self.control_plane),
             last_controller_snapshot: Arc::clone(&self.last_controller_snapshot),
             server_features: Arc::clone(&self.server_features),
@@ -779,7 +779,10 @@ impl Daemon {
     async fn run_control_update_loop(self: Arc<Self>) {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {},
+                _ = self.control_wake.notified() => {},
+            }
             if let Err(error) = self.sync_control_snapshot().await {
                 if let Err(restore_error) = self.restore_cached_topology().await {
                     eprintln!("[daemon] cached topology retry failed: {restore_error}");

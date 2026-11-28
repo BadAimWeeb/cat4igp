@@ -146,6 +146,8 @@ impl ServerConfig {
                     if !ip.is_unspecified() && !ip.is_multicast() && port != 0 && id == peer => {},
                 (Some(Protocol::Ip6(ip)), Some(Protocol::Tcp(port)), Some(Protocol::P2p(id)), None)
                     if !ip.is_unspecified() && !ip.is_multicast() && port != 0 && id == peer => {},
+                (Some(Protocol::Dns4(host) | Protocol::Dns6(host)), Some(Protocol::Tcp(port)), Some(Protocol::P2p(id)), None)
+                    if !host.is_empty() && port != 0 && id == peer => {},
                 _ => return Err("invalid controller address".into()),
             }
         }
