@@ -835,6 +835,7 @@ pub(crate) async fn send(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Keys {
+    #[serde(default)]
     origin: String,
     issuer: String,
     audience: String,
@@ -1011,16 +1012,33 @@ pub(crate) fn session_id(keys: &Keys, token: &str, now: u64) -> Option<String> {
 
 pub(crate) fn verify(keys: &Keys, token: &str, now: u64) -> bool { session_id(keys, token, now).is_some() }
 
+fn localhost_http_origin(origin: &str, uri: &axum::http::Uri) -> bool {
+    uri.scheme_str() == Some("http")
+        && match uri.port_u16() {
+            Some(port) if port != 0 => origin == format!("http://localhost:{port}"),
+            None => origin == "http://localhost",
+            _ => false,
+        }
+}
+
+fn trusted_origin(configured: &str, headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    if configured.starts_with("https://") && origin == configured {
+        return true;
+    }
+    let Ok(uri) = origin.parse::<axum::http::Uri>() else { return false };
+    localhost_http_origin(origin, &uri)
+        && headers.get(header::HOST).and_then(|host| host.to_str().ok())
+            == uri.authority().map(|authority| authority.as_str())
+}
+
 async fn guard(State(web): State<Web>, request: Request, next: Next) -> Response {
     if !matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
-    ) && request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        != Some(web.keys.origin.as_str())
-    {
+    ) && !trusted_origin(&web.keys.origin, request.headers()) {
         return failure(StatusCode::FORBIDDEN, "untrusted origin");
     }
     if request.method() == axum::http::Method::POST
@@ -1229,11 +1247,12 @@ async fn mutate(
 }
 
 fn validate_keys(keys: &Keys) -> Result<(), Error> {
-    let uri: axum::http::Uri = keys.origin.parse()?;
-    if uri.scheme_str() != Some("https")
-        || uri.authority().is_none()
-        || uri.path_and_query().is_some_and(|p| p.as_str() != "/")
-        || keys.origin.ends_with('/')
+    let valid_origin = keys.origin.is_empty() || keys.origin.parse::<axum::http::Uri>().is_ok_and(|uri| {
+        localhost_http_origin(&keys.origin, &uri) ||
+            (uri.scheme_str() == Some("https") && uri.authority().is_some()
+                && uri.path_and_query().is_none_or(|p| p.as_str() == "/") && !keys.origin.ends_with('/'))
+    });
+    if !valid_origin
         || keys.issuer.is_empty()
         || keys.audience.is_empty()
         || keys.keys.is_empty()
@@ -1247,6 +1266,31 @@ fn validate_keys(keys: &Keys) -> Result<(), Error> {
         return Err("invalid JWT configuration".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn localhost_http_requires_matching_authority() {
+    for (origin, host, allowed) in [
+        ("http://localhost", "localhost", true),
+        ("http://localhost:8080", "localhost:8080", true),
+        ("http://localhost:8080", "localhost:8081", false),
+        ("http://localhost", "controller.example", false),
+        ("http://localhost.evil.example", "localhost.evil.example", false),
+        ("http://user@localhost:8080", "user@localhost:8080", false),
+        ("http://localhost:8080/path", "localhost:8080", false),
+        ("https://controller.example", "backend:8080", true),
+        ("http://controller.example", "controller.example", false),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        headers.insert(header::HOST, host.parse().unwrap());
+        assert_eq!(trusted_origin("https://controller.example", &headers), allowed, "{origin} → {host}");
+    }
+    let keys: Keys = serde_json::from_value(serde_json::json!({
+        "issuer": "test", "audience": "browser", "active": "test", "keys": {"test": "a".repeat(32)}
+    })).unwrap();
+    validate_keys(&keys).unwrap();
 }
 
 pub(crate) async fn router(jobs: crate::DatabaseSender) -> Result<Router, Error> {
