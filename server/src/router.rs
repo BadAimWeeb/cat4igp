@@ -7,14 +7,21 @@ use axum::{
 pub(crate) async fn make_router(
     jobs: crate::DatabaseSender,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    Ok(Router::new()
-        .route(
-            "/",
-            axum::routing::get(|| async {
-                "CAT4IGP Controller Server - https://github.com/BadAimWeeb/cat4igp"
-            }),
-        )
-        .nest(
+    use tower_http::services::{ServeDir, ServeFile};
+    let web = if let Some(path) = std::env::var_os("WEB_ROOT") {
+        let path = std::path::PathBuf::from(path);
+        let index = path.join("index.html");
+        if !index.is_file() || !path.join("assets").is_dir() {
+            return Err("WEB_ROOT must contain the built frontend index.html and assets directory".into());
+        }
+        Router::new().route_service("/", ServeFile::new(index))
+            .nest_service("/assets", ServeDir::new(path.join("assets")).append_index_html_on_directories(false))
+    } else {
+        Router::new().route("/", axum::routing::get(|| async {
+            "CAT4IGP Controller Server - https://github.com/BadAimWeeb/cat4igp"
+        }))
+    };
+    Ok(web.nest(
             "/admin",
             crate::admin::router(jobs.clone())
                 .await

@@ -83,6 +83,8 @@ jobs:
             test -w /data
             test -x /usr/bin/cat4igp-server
             test -f /usr/share/licenses/cat4igp/LICENSE
+            test -s "$WEB_ROOT/index.html"
+            test -n "$(find "$WEB_ROOT/assets" -type f -name "*.js" -print -quit)"
             cat4igp-server migrate
             AUTO_MIGRATE=false cat4igp-server migrate
             output=$(ldd /usr/bin/cat4igp-server 2>&1)
