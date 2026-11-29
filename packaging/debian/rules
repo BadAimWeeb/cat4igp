@@ -2,6 +2,7 @@
 
 export CARGO_TARGET_DIR := $(CURDIR)/target
 export DEB_BUILD_OPTIONS := $(DEB_BUILD_OPTIONS) noautodbgsym
+binary := target/$(if $(CAT4IGP_RUST_TARGET),$(CAT4IGP_RUST_TARGET)/)release/cat4igp-client
 
 %:
 	dh $@
@@ -9,13 +10,13 @@ export DEB_BUILD_OPTIONS := $(DEB_BUILD_OPTIONS) noautodbgsym
 override_dh_auto_configure:
 
 override_dh_auto_build:
-	cargo build --locked --release -p cat4igp-client
+	cargo build --locked --release -p cat4igp-client $(if $(CAT4IGP_RUST_TARGET),--target $(CAT4IGP_RUST_TARGET))
 
 override_dh_auto_test:
-	target/release/cat4igp-client --help >/dev/null
+	$(if $(CAT4IGP_RUST_TARGET),qemu-riscv64 -L /usr/riscv64-linux-gnu) $(binary) --help >/dev/null
 
 override_dh_auto_install:
-	install -Dm755 target/release/cat4igp-client debian/cat4igp-client/usr/bin/cat4igp-client
+	install -Dm755 $(binary) debian/cat4igp-client/usr/bin/cat4igp-client
 	install -Dm600 packaging/client.toml debian/cat4igp-client/etc/cat4igp/client.toml
 	install -dm700 debian/cat4igp-client/var/lib/cat4igp-client
 	install -Dm644 packaging/cat4igp-client.service debian/cat4igp-client/usr/lib/systemd/system/cat4igp-client.service

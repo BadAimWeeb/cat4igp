@@ -3,6 +3,11 @@ name: Client packages
 on:
   push:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the selected release tag after all builds pass
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,10 +38,10 @@ jobs:
         include:
           - { distro: alpine, arch: x86_64, runner: ubuntu-24.04 }
           - { distro: alpine, arch: aarch64, runner: ubuntu-24.04-arm }
-          - { distro: alpine, arch: riscv64, runner: ubuntu-24.04-riscv }
+          - { distro: alpine, arch: riscv64, runner: ubuntu-24.04 }
           - { distro: debian, arch: x86_64, runner: ubuntu-24.04 }
           - { distro: debian, arch: aarch64, runner: ubuntu-24.04-arm }
-          - { distro: debian, arch: riscv64, runner: ubuntu-24.04-riscv }
+          - { distro: debian, arch: riscv64, runner: ubuntu-24.04 }
           - { distro: arch, arch: x86_64, runner: ubuntu-24.04 }
           - { distro: static, arch: x86_64, runner: ubuntu-24.04 }
           - { distro: static, arch: aarch64, runner: ubuntu-24.04-arm }
@@ -71,7 +76,11 @@ jobs:
 
   publish:
     needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      success() && needs.build.result == 'success' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_release))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -110,18 +119,12 @@ jobs:
             test "${#files[@]}" -eq 1
             test -f "$directory/BUILD-DEPENDENCIES.txt"
             test -f "$directory/BUILD-PROVENANCE.jsonl"
-            # ponytail: RISC-V currently builds on RISE self-hosted runners; replace
-            # this exception when a trusted GitHub-hosted build path is available.
-            runner_policy=(--deny-self-hosted-runners)
-            case "$(basename "$directory")" in
-              client-alpine-riscv64|client-debian-riscv64) runner_policy=() ;;
-            esac
             for artifact in "${files[0]}" "$directory/BUILD-DEPENDENCIES.txt"; do
               gh attestation verify "$artifact" --repo "$GH_REPO" \
                 --bundle "$directory/BUILD-PROVENANCE.jsonl" \
                 --signer-workflow "$GH_REPO/.github/workflows/packages.yml" \
                 --source-digest "$SOURCE_SHA" --source-ref "$SOURCE_REF" \
-                "${runner_policy[@]}"
+                --deny-self-hosted-runners
             done
             # Prefix prevents Alpine/OpenWrt or ARM/x86 package name collisions.
             cp "${files[0]}" "release/$(basename "$directory")-$(basename "${files[0]}")"

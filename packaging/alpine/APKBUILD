@@ -19,15 +19,23 @@ prepare() {
 }
 
 build() {
-	CARGO_TARGET_DIR="$builddir/target" cargo build --locked --release -p cat4igp-client
+	if [ -n "${CAT4IGP_RUST_TARGET:-}" ]; then
+		# abuild supplies GCC flags and an Alpine sysroot; Zig provides its own musl sysroot.
+		export CFLAGS_riscv64gc_unknown_linux_musl="-Os" CXXFLAGS_riscv64gc_unknown_linux_musl="-Os"
+	fi
+	CARGO_TARGET_DIR="$builddir/target" cargo build --locked --release -p cat4igp-client ${CAT4IGP_RUST_TARGET:+--target "$CAT4IGP_RUST_TARGET"}
 }
 
 check() {
-	"$builddir/target/release/cat4igp-client" --help >/dev/null
+	if [ -n "${CAT4IGP_RUST_TARGET:-}" ]; then
+		qemu-riscv64 "$builddir/target/$CAT4IGP_RUST_TARGET/release/cat4igp-client" --help >/dev/null
+	else
+		"$builddir/target/release/cat4igp-client" --help >/dev/null
+	fi
 }
 
 package() {
-	install -Dm755 "$builddir/target/release/cat4igp-client" "$pkgdir/usr/bin/cat4igp-client"
+	install -Dm755 "$builddir/target/${CAT4IGP_RUST_TARGET:+$CAT4IGP_RUST_TARGET/}release/cat4igp-client" "$pkgdir/usr/bin/cat4igp-client"
 	install -Dm600 "$builddir/packaging/client.toml" "$pkgdir/etc/cat4igp/client.toml"
 	install -dm700 "$pkgdir/var/lib/cat4igp-client"
 	install -Dm755 "$builddir/packaging/cat4igp-client.openrc" "$pkgdir/etc/init.d/cat4igp-client"

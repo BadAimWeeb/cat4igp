@@ -92,7 +92,7 @@ fi
 distro=$1 arch=$2
 case "$distro/$arch" in alpine/x86_64|alpine/aarch64|alpine/riscv64|debian/x86_64|debian/aarch64|debian/riscv64|arch/x86_64|openwrt/x86_64|openwrt/aarch64|static/x86_64|static/aarch64) ;; *) die 'Unsupported target' ;; esac
 expected_host=$arch
-[[ $distro != openwrt ]] || expected_host=x86_64
+if [[ $distro == openwrt || $arch == riscv64 ]]; then expected_host=x86_64; fi
 [[ $(uname -m) == "$expected_host" ]] || die "This build requires a $expected_host host"
 ref=${GITHUB_REF:-refs/heads/local}
 sha=${GITHUB_SHA:-$(git -C "$root" rev-parse HEAD)}
@@ -112,7 +112,7 @@ if [[ ${3:-} != --inside ]]; then
     # Linked worktrees and --separate-git-dir checkouts store objects outside /repo.
     git_mounts_for "$root"
     mkdir -p "$root/dist/$distro-$arch"
-    # Native runners only; both OpenWrt SDKs execute on x86_64.
+    # RISC-V cross toolchains and OpenWrt SDKs execute on x86_64.
     docker run --rm -v "$root:/repo:ro" "${git_mounts[@]}" -v "$root/dist/$distro-$arch:/out" \
         -e GITHUB_REF="$ref" -e GITHUB_SHA="$sha" -e OUTPUT_UID="$(id -u)" -e OUTPUT_GID="$(id -g)" \
         "$image" sh -ec '
@@ -130,18 +130,27 @@ if [[ ${3:-} != --inside ]]; then
     exit
 fi
 
+alpine_sysroot=/opt/cat4igp-riscv64-sysroot
+export alpine_sysroot
 [[ $(id -u) == 0 ]] || die 'Container bootstrap requires root'
 case $distro in
     alpine|static)
         apk add --no-cache alpine-sdk cmake curl musl-dev gcc g++ libgcc coreutils perl linux-headers
         if [[ $arch == riscv64 ]]; then
-            apk add --no-cache rust=1.96.1-r0 cargo=1.96.1-r0
+            apk add --no-cache zig binutils-riscv64 qemu-riscv64
+            apk --arch riscv64 --root "$alpine_sysroot" --initdb --keys-dir /usr/share/apk/keys/riscv64 \
+                --repositories-file /etc/apk/repositories --no-scripts add musl libgcc
         fi
         adduser -D builder; addgroup builder abuild ;;
     debian|openwrt)
         apt-get install -y --no-install-recommends build-essential cmake curl debhelper devscripts fakeroot \
             python3 python3-setuptools unzip file rsync gawk gettext libncurses-dev zstd wget perl patch \
             bzip2 flex bison libssl-dev libelf-dev time
+        if [[ $arch == riscv64 ]]; then
+            dpkg --add-architecture riscv64
+            apt-get update
+            apt-get install -y --no-install-recommends g++-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user libc6:riscv64 libgcc-s1:riscv64
+        fi
         useradd -m builder ;;
     arch)
         pacman -S --needed --noconfirm base-devel cmake curl nftables
@@ -166,19 +175,47 @@ su builder -s /bin/bash <<'BUILD'
 set -euo pipefail
 cd "$WORK"
 export PATH="$HOME/.cargo/bin:$PATH"
-if [[ $DISTRO == alpine && $ARCH == riscv64 ]]; then
-    # ponytail: upstream 1.94 lacks this musl host; use Alpine's pinned native
-    # compiler until upstream distributes riscv64gc musl host tools.
-    unset RUSTUP_TOOLCHAIN
-    rustc --version
-    cargo --version
-elif [[ $DISTRO != openwrt ]]; then
+if [[ $DISTRO != openwrt ]]; then
     host="$ARCH-unknown-linux-gnu"
-    [[ $ARCH != riscv64 ]] || host=riscv64gc-unknown-linux-gnu
-    [[ $DISTRO != alpine && $DISTRO != static ]] || host="$ARCH-unknown-linux-musl"
+    [[ $ARCH != riscv64 ]] || host=x86_64-unknown-linux-gnu
+    if [[ $DISTRO == alpine || $DISTRO == static ]]; then host="$(uname -m)-unknown-linux-musl"; fi
     curl -fL --retry 3 https://sh.rustup.rs -o rustup.sh
     sh rustup.sh -y --profile minimal --default-host "$host" --default-toolchain 1.94.0
     export RUSTUP_TOOLCHAIN=1.94.0
+fi
+if [[ $ARCH == riscv64 ]]; then
+    if [[ $DISTRO == alpine ]]; then
+        export CAT4IGP_RUST_TARGET=riscv64gc-unknown-linux-musl
+        mkdir "$WORK/cross-bin"
+        cat > "$WORK/cross-bin/cc-riscv64" <<'EOF'
+#!/bin/bash
+args=()
+for arg; do
+    case $arg in
+        --target=riscv64-unknown-linux-musl) ;;
+        -Wl,-z,pack-relative-relocs) ;; # Zig's RISC-V linker uses ordinary relocations.
+        -Wp,-U_FORTIFY_SOURCE) args+=(-U_FORTIFY_SOURCE) ;;
+        *) args+=("$arg") ;;
+    esac
+done
+driver=cc
+[[ ${0##*/} != cxx-riscv64 ]] || driver=c++
+exec zig "$driver" -target riscv64-linux-musl -mcpu=baseline "${args[@]}"
+EOF
+        ln -s cc-riscv64 "$WORK/cross-bin/cxx-riscv64"
+        chmod +x "$WORK/cross-bin/cc-riscv64"
+        export CC_riscv64gc_unknown_linux_musl="$WORK/cross-bin/cc-riscv64"
+        export CXX_riscv64gc_unknown_linux_musl="$WORK/cross-bin/cxx-riscv64"
+        export AR_riscv64gc_unknown_linux_musl=riscv64-alpine-linux-musl-ar
+        export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER="$CC_riscv64gc_unknown_linux_musl"
+    else
+        export CAT4IGP_RUST_TARGET=riscv64gc-unknown-linux-gnu
+        export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc
+        export CC_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-gcc
+        export CXX_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-g++
+        export AR_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-ar
+    fi
+    rustup target add "$CAT4IGP_RUST_TARGET"
 fi
 case $DISTRO in
     static)
@@ -208,7 +245,11 @@ case $DISTRO in
     alpine)
         cp workspace/packaging/alpine/APKBUILD .
         # Dependencies installed above; no privileged dependency installation by the builder.
-        pkgver="$CAT4IGP_PKGVER" abuild -d
+        if [[ $ARCH == riscv64 ]]; then
+            CBUILDROOT="$alpine_sysroot" CHOST=riscv64-alpine-linux-musl pkgver="$CAT4IGP_PKGVER" abuild -d
+        else
+            pkgver="$CAT4IGP_PKGVER" abuild -d
+        fi
         find "$HOME/packages" -name 'cat4igp-client-*.apk' -exec cp {} "$WORK/" \; ;;
     debian)
         cp -a workspace/packaging/debian workspace/debian
@@ -216,7 +257,9 @@ case $DISTRO in
         chmod +x debian/rules
         DEBFULLNAME=BadAimWeeb DEBEMAIL=badaimweeb@protonmail.com \
             dch --force-bad-version --newversion "$CAT4IGP_PKGVER-1" --distribution trixie 'CI client build.'
-        dpkg-buildpackage -b -us -uc ;;
+        package_arch=()
+        if [[ $ARCH == riscv64 ]]; then package_arch=(-a riscv64); fi
+        dpkg-buildpackage "${package_arch[@]}" -b -us -uc ;;
     arch)
         cp workspace/packaging/arch/PKGBUILD .
         makepkg --noconfirm ;;
