@@ -358,7 +358,7 @@ try {
     const original = fetch;
     const inventory = {
       nodes: [1, 2].map(id => ({ id, name: 'Fixture node ' + id, created_at: '', last_seen: null })),
-      meshes: [1, 2].map(id => ({ id, name: 'Fixture mesh ' + id, auto_wireguard: true, mtu: 1420, fec: id === 2 })),
+      meshes: [1, 2].map(id => ({ id, name: 'Fixture mesh ' + id, auto_wireguard: true, mtu: 1420, fec: id === 2, wireguard_family: id === 2 ? 'ipv6' : 'both' })),
       memberships: [{ node_id: 1, mesh_id: 1 }, { node_id: 2, mesh_id: 2 }], invites: [], tunnels: [], l2tp_tunnels: [], l2tp_v2_tunnels: []
     };
     window.membershipFixture = { inventory, writes: [], restore: () => { window.fetch = original; } };
@@ -401,8 +401,8 @@ try {
   await nav('Meshes');
   await wait(`document.querySelector('.inventory tbody')?.textContent.includes('Fixture mesh 2')`);
   assert.equal(await evaluate(`Array.from(document.querySelectorAll('.inventory thead th')).map(c => c.textContent).join(',')`), 'Mesh,Auto WireGuard,Actions');
-  assert.equal(await evaluate(`document.querySelector('.inventory tbody tr:first-child td').textContent.trim()`), 'MTU 1420');
-  assert.equal(await evaluate(`document.querySelector('.inventory tbody tr:last-child td').textContent.trim()`), 'MTU 1420 · FEC enabled');
+  assert.equal(await evaluate(`document.querySelector('.inventory tbody tr:first-child td').textContent.trim()`), 'MTU 1420 · IPv4 + IPv6');
+  assert.equal(await evaluate(`document.querySelector('.inventory tbody tr:last-child td').textContent.trim()`), 'MTU 1420 · FEC enabled · IPv6');
   await nav('Nodes');
   await wait(`!!document.querySelector('[aria-label="Actions for node #1"]')`);
   assert.equal(await evaluate(`document.querySelectorAll('nav button').length === 4 && !document.querySelector('nav').textContent.includes('Memberships')`), true);

@@ -1477,7 +1477,7 @@ mod tests {
         );
         assert_eq!(
             inventory["meshes"],
-            serde_json::json!([{"id":1,"name":"mesh","auto_wireguard":true,"mtu":1420,"fec":false,"faketcp":false}])
+            serde_json::json!([{"id":1,"name":"mesh","auto_wireguard":true,"mtu":1420,"fec":false,"faketcp":false,"wireguard_family":"both"}])
         );
         assert_eq!(
             inventory["memberships"],
