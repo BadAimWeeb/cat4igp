@@ -218,13 +218,15 @@ export function createMockApi() {
       case "create_mesh": {
         if (!Object.hasOwn(b, "fec")) b.fec = false;
         if (!Object.hasOwn(b, "faketcp")) b.faketcp = false;
-        fields(b, ["action", "name", "auto_wireguard", "mtu", "fec", "faketcp"]);
+        fields(b, ["action", "name", "auto_wireguard", "mtu", "fec", "faketcp", ...(Object.hasOwn(b, "wireguard_family") ? ["wireguard_family"] : [])]);
         requireValue(
           name(b.name) &&
             typeof b.auto_wireguard === "boolean" &&
             typeof b.fec === "boolean" &&
             typeof b.faketcp === "boolean" &&
             (b.auto_wireguard || (!b.fec && !b.faketcp)) &&
+            (!Object.hasOwn(b, "wireguard_family") || (b.auto_wireguard &&
+              (b.wireguard_family === "ipv4" || b.wireguard_family === "ipv6" || b.wireguard_family === "both"))) &&
             uint(b.mtu) &&
             ((b.mtu >= 1280 && b.mtu <= 9000) ||
               (!b.auto_wireguard && b.mtu === 0)),
@@ -237,6 +239,7 @@ export function createMockApi() {
           mtu: b.auto_wireguard ? (b.mtu as number) : 0,
           fec: b.fec as boolean,
           faketcp: b.faketcp as boolean,
+          wireguard_family: (b.wireguard_family ?? "both") as Inventory["meshes"][number]["wireguard_family"],
         });
         return { committed: true, mesh_id: id };
       }

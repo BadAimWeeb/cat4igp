@@ -6,7 +6,7 @@ type Node = {
   last_seen: string | null;
   features?: Features | null;
 };
-type Mesh = { id: number; name: string; auto_wireguard: boolean; mtu: number; fec: boolean; faketcp?: boolean };
+type Mesh = { id: number; name: string; auto_wireguard: boolean; mtu: number; fec: boolean; faketcp?: boolean; wireguard_family?: "ipv4" | "ipv6" | "both" };
 type Membership = { mesh_id: number; node_id: number };
 type Invite = {
   id: number;
@@ -88,6 +88,7 @@ export function inventoryFrom(value: unknown): Inventory {
         typeof r.auto_wireguard === "boolean" &&
         typeof r.fec === "boolean" &&
         (r.faketcp === undefined || typeof r.faketcp === "boolean") &&
+        (r.wireguard_family === undefined || r.wireguard_family === "ipv4" || r.wireguard_family === "ipv6" || r.wireguard_family === "both") &&
         integer(r.mtu),
     ) ||
     !rows(data.memberships, (r) => integer(r.mesh_id) && integer(r.node_id)) ||

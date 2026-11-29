@@ -849,7 +849,7 @@ pub fn prepare_enrollment_allocation(
             let mut peers = get_mesh_members(conn, mesh.id)?;
             peers.sort_by_key(|peer| peer.id);
             for peer in peers {
-                for ipv6 in [false, true] {
+                for &ipv6 in mesh.endpoint_families() {
                     id = id
                         .checked_add(1)
                         .ok_or(diesel::result::Error::RollbackTransaction)?;
@@ -954,9 +954,10 @@ pub fn apply_enrollment(
                     let group = crate::schema::mesh_groups::table.find(id).first::<crate::models::MeshGroup>(conn)?;
                     let mut peers = get_mesh_members(conn, id)?;
                     peers.sort_by_key(|peer| peer.id);
-                    if group.auto_wireguard {
-                        peers.into_iter().flat_map(|peer| [(peer.id, group.auto_wireguard_mtu, false), (peer.id, group.auto_wireguard_mtu, true)]).collect::<Vec<_>>()
-                    } else { vec![] }
+                    let mtu = group.auto_wireguard_mtu;
+                    let families = group.endpoint_families();
+                    peers.into_iter().flat_map(|peer| families.iter()
+                        .map(move |&ipv6| (peer.id, mtu, ipv6))).collect::<Vec<_>>()
                 }
                 None => vec![],
             };
@@ -1302,28 +1303,15 @@ pub(crate) fn join_mesh_at(
 
         for peer in peer_nodes {
             if peer.id != node_id_val {
-                // create wireguard tunnel for both ipv4 and ipv6 channel
-                create_wireguard_tunnel_at(
-                    conn,
-                    node_id_val,
-                    peer.id,
-                    mesh.auto_wireguard_mtu,
-                    false,
-                    applied_at,
-                )?;
-
-                create_wireguard_tunnel_at(
-                    conn,
-                    node_id_val,
-                    peer.id,
-                    mesh.auto_wireguard_mtu,
-                    true,
-                    applied_at,
-                )?;
+                for &ipv6 in mesh.endpoint_families() {
+                    create_wireguard_tunnel_at(conn, node_id_val, peer.id, mesh.auto_wireguard_mtu, ipv6, applied_at)?;
+                }
             }
         }
-        diesel::sql_query("INSERT OR IGNORE INTO tunnel_intents(tunnel_id,kind,mesh_id) SELECT t.id,'mesh',? FROM wireguard_tunnels t JOIN mesh_group_memberships a ON a.node_id=t.node_id_peer1 AND a.mesh_group_id=? JOIN mesh_group_memberships b ON b.node_id=t.node_id_peer2 AND b.mesh_group_id=?")
-            .bind::<diesel::sql_types::Integer,_>(mesh_id_val).bind::<diesel::sql_types::Integer,_>(mesh_id_val).bind::<diesel::sql_types::Integer,_>(mesh_id_val).execute(conn)?;
+        for &ipv6 in mesh.endpoint_families() {
+            diesel::sql_query("INSERT OR IGNORE INTO tunnel_intents(tunnel_id,kind,mesh_id) SELECT t.id,'mesh',?1 FROM wireguard_tunnels t JOIN mesh_group_memberships a ON a.node_id=t.node_id_peer1 AND a.mesh_group_id=?1 JOIN mesh_group_memberships b ON b.node_id=t.node_id_peer2 AND b.mesh_group_id=?1 WHERE t.endpoint_ipv6=?2")
+                .bind::<diesel::sql_types::Integer,_>(mesh_id_val).bind::<diesel::sql_types::Bool,_>(ipv6).execute(conn)?;
+        }
     }
 
     Ok(())

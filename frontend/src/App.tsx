@@ -376,6 +376,7 @@ export function App() {
           action: "create_mesh",
           name: checkedName(String(values.get("name"))),
           auto_wireguard: auto,
+          ...(auto ? { wireguard_family: values.get("wireguard_family") } : {}),
           fec: auto && values.get("fec") === "on",
           faketcp: auto && values.get("faketcp") === "on",
           mtu,

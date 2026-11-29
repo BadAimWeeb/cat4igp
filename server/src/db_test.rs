@@ -590,6 +590,85 @@ fn l2tpv2_provisioning_validation_snapshots_and_cascade() {
 }
 
 #[test]
+fn mesh_family_migration_backfills_missing_ipv6() {
+    let mut conn = SqliteConnection::establish(":memory:").unwrap();
+    let mut migrations = <EmbeddedMigrations as MigrationSource<diesel::sqlite::Sqlite>>::migrations(&MIGRATIONS).unwrap();
+    migrations.sort_by_key(|m| m.name().version().as_owned());
+    let target = migrations.iter().position(|m| m.name().version().to_string() == "202611280000000000").unwrap();
+    assert!(conn.applied_migrations().unwrap().is_empty());
+    conn.run_migrations(&migrations[..target]).unwrap();
+    conn.batch_execute("INSERT INTO nodes(id,name,auth_key) VALUES(1,'a','a'),(2,'b','b'),(3,'c','c'),(4,'d','d');
+        INSERT INTO node_control_identities(node_id,peer_id,signing_key,encryption_key,topology_revision) SELECT id,name,auth_key,auth_key,7 FROM nodes;
+        INSERT INTO mesh_groups(id,name,auto_wireguard,auto_wireguard_mtu,created_at) VALUES(1,'a',1,1420,CURRENT_TIMESTAMP),(2,'b',1,1380,CURRENT_TIMESTAMP),(3,'disabled',0,0,CURRENT_TIMESTAMP);
+        INSERT INTO mesh_group_memberships(mesh_group_id,node_id,created_at) VALUES(1,1,CURRENT_TIMESTAMP),(1,2,CURRENT_TIMESTAMP),(1,3,CURRENT_TIMESTAMP),(2,1,CURRENT_TIMESTAMP),(2,2,CURRENT_TIMESTAMP),(3,1,CURRENT_TIMESTAMP),(3,4,CURRENT_TIMESTAMP);
+        INSERT INTO wireguard_tunnels(id,node_id_peer1,node_id_peer2,endpoint_ipv6,mtu) VALUES(1,1,2,0,1420),(2,3,1,1,1400);
+        INSERT INTO tunnel_intents VALUES(2,'manual',0);
+        UPDATE application_kv SET value='50' WHERE key='management_id/tunnel';").unwrap();
+    let before = conn.applied_migrations().unwrap();
+    conn.batch_execute("UPDATE node_control_identities SET topology_revision=9223372036854775807 WHERE node_id=2;").unwrap();
+    assert!(migrate(&mut conn, true).is_err());
+    assert_eq!(conn.applied_migrations().unwrap(), before);
+    assert_eq!(next_management_id(&mut conn, "tunnel").unwrap(), 51);
+    conn.batch_execute("UPDATE node_control_identities SET topology_revision=7 WHERE node_id=2;").unwrap();
+    migrate(&mut conn, true).unwrap();
+    assert_eq!(next_management_id(&mut conn, "tunnel").unwrap(), 53);
+    conn.batch_execute("CREATE TEMP TABLE verify_backfill(ok INTEGER NOT NULL CHECK(ok=1));
+        INSERT INTO verify_backfill SELECT count(*)=4 FROM wireguard_tunnels;
+        INSERT INTO verify_backfill SELECT count(*)=1 FROM wireguard_tunnels WHERE id=51 AND node_id_peer1=1 AND node_id_peer2=2 AND endpoint_ipv6=1 AND mtu=1380;
+        INSERT INTO verify_backfill SELECT count(*)=1 FROM wireguard_tunnels WHERE id=2 AND mtu=1400 AND node_id_peer1=3;
+        INSERT INTO verify_backfill SELECT count(*)=2 FROM tunnel_intents WHERE tunnel_id=51 AND kind='mesh';
+        INSERT INTO verify_backfill SELECT count(*)=2 FROM tunnel_intents WHERE tunnel_id=2;
+        INSERT INTO verify_backfill SELECT count(*)=3 FROM node_control_identities WHERE node_id<=3 AND topology_revision=8;
+        INSERT INTO verify_backfill SELECT count(*)=1 FROM node_control_identities WHERE node_id=4 AND topology_revision=7;").unwrap();
+}
+
+#[test]
+fn mesh_family_limits_membership_and_enrollment_allocation() {
+    use crate::admin::{Action, Mutation, Operation};
+    for (family, expected) in [("ipv4", &[false][..]), ("ipv6", &[true][..]), ("both", &[false, true][..])] {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        migrate(&mut conn, true).unwrap();
+        conn.batch_execute("INSERT INTO nodes(id,name,auth_key) VALUES(1,'a','a'),(2,'b','b');
+            INSERT INTO application_kv SELECT 'wireguard_key/' || id, json_object('public_key',auth_key,'created_at','2026-01-01') FROM nodes;
+            INSERT INTO node_control_identities(node_id,peer_id,signing_key,encryption_key) VALUES(1,'a','a','a'),(2,'b','b','b');").unwrap();
+        let at = chrono::Utc::now().naive_utc();
+        let action = Action::CreateMesh { name: "test".into(), auto_wireguard: true, mtu: 1420,
+            fec: false, faketcp: false, wireguard_family: Some(family.into()) };
+        assert!(crate::admin::apply(&mut conn, &Mutation { request_id: "mesh".into(), applied_at: at, action }).unwrap().is_ok());
+        join_mesh_at(&mut conn, 1, 1, at).unwrap();
+        join_mesh_at(&mut conn, 2, 1, at).unwrap();
+        let inventory = crate::admin::read(&mut conn, Operation::Inventory).unwrap();
+        assert_eq!(inventory["meshes"][0]["wireguard_family"], family);
+        let mut families: Vec<_> = topology_snapshot(&mut conn, 1, 0).unwrap().tunnels.into_iter().map(|t| t.endpoint_ipv6).collect();
+        families.sort();
+        assert_eq!(families, expected);
+        conn.batch_execute("INSERT INTO invites(code,override_join_mesh) VALUES('mesh-invite',1);").unwrap();
+        let allocation = prepare_enrollment_allocation(&mut conn, "mesh-invite").unwrap();
+        assert_eq!(allocation.tunnels.iter().map(|t| (t.1, t.3)).collect::<Vec<_>>(),
+            [1, 2].into_iter().flat_map(|peer| expected.iter().map(move |&ipv6| (peer, ipv6))).collect::<Vec<_>>());
+        let command = EnrollmentCommand {
+            allocation, node_id: 3, auth_key: "auth-c".into(), applied_at: at,
+            request: cat4igp_shared::control::EnrollmentRequest {
+                request_id: "new-node".into(), node_name: "c".into(), invitation_code: "mesh-invite".into(),
+                client_peer_id: "peer-c".into(), client_signing_key: "signing-c".into(),
+                client_encryption_key: "encryption-c".into(), wireguard_public_key: "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            },
+            response: cat4igp_shared::control::EnrollmentResponse {
+                node_id: 3, topology_revision: 0, network_id: "network".into(),
+                controller_signing_key: "controller".into(), controller_encryption_key: "controller-encryption".into(),
+            },
+        };
+        assert!(matches!(apply_enrollment(&mut conn, &command).unwrap().0, cat4igp_shared::control::ControlResponse::Enrolled(_)));
+        for peer in [1, 2] {
+            let mut families: Vec<_> = topology_snapshot(&mut conn, 3, 0).unwrap().tunnels.into_iter()
+                .filter(|t| t.peer_node_id == peer).map(|t| t.endpoint_ipv6).collect();
+            families.sort();
+            assert_eq!(families, expected);
+        }
+    }
+}
+
+#[test]
 fn mesh_mtu_updates_owned_tunnels_revisions_and_future_members() {
     use crate::admin::{Action, Mutation, Operation};
     let mut conn = SqliteConnection::establish(":memory:").unwrap();
@@ -671,6 +750,7 @@ fn mesh_fec_policy_shared_tunnels_revisions_and_rollback() {
     for (id, fec) in [(1, false), (2, true)] {
         let create = command(&format!("create-{id}"), Action::CreateMesh {
             name: format!("mesh-{id}"), auto_wireguard: true, mtu: 1420, fec, faketcp: false,
+            wireguard_family: None,
         });
         assert!(crate::admin::apply(&mut conn, &create).unwrap().is_ok());
         for node_id in [1, 2] {
@@ -717,9 +797,10 @@ fn mesh_fec_policy_shared_tunnels_revisions_and_rollback() {
     assert_eq!(crate::admin::read(&mut conn, Operation::Inventory).unwrap()["meshes"][2]["fec"], false);
     assert!(crate::admin::apply(&mut conn, &command("no-auto", Action::CreateMesh {
         name: "no-auto".into(), auto_wireguard: false, mtu: 0, fec: false, faketcp: false,
+        wireguard_family: None,
     })).unwrap().is_ok());
     for (key, action) in [
-        ("bad-create", Action::CreateMesh { name: "bad".into(), auto_wireguard: false, mtu: 0, fec: true, faketcp: false }),
+        ("bad-create", Action::CreateMesh { name: "bad".into(), auto_wireguard: false, mtu: 0, fec: true, faketcp: false, wireguard_family: None }),
         ("bad-update", Action::SetMeshFec { id: 4, fec: true }),
         ("missing", Action::SetMeshFec { id: 999, fec: true }),
     ] {
@@ -740,6 +821,7 @@ fn mesh_faketcp_policy_preserves_shared_and_explicit_settings() {
     for (id, faketcp) in [(1, false), (2, true)] {
         assert!(crate::admin::apply(&mut conn, &command(&format!("create-{id}"), Action::CreateMesh {
             name: format!("mesh-{id}"), auto_wireguard: true, mtu: 1420, fec: false, faketcp,
+            wireguard_family: None,
         })).unwrap().is_ok());
         for node_id in [1, 2] {
             assert!(crate::admin::apply(&mut conn, &command(&format!("join-{id}-{node_id}"), Action::AddMembership { mesh_id: id, node_id })).unwrap().is_ok());
@@ -766,7 +848,7 @@ fn mesh_faketcp_policy_preserves_shared_and_explicit_settings() {
     assert!(crate::admin::apply(&mut conn, &command("legacy", action)).unwrap().is_ok());
     assert_eq!(crate::admin::read(&mut conn, Operation::Inventory).unwrap()["meshes"][2]["faketcp"], false);
     for (key, action) in [
-        ("bad-create", Action::CreateMesh { name: "bad".into(), auto_wireguard: false, mtu: 0, fec: false, faketcp: true }),
+        ("bad-create", Action::CreateMesh { name: "bad".into(), auto_wireguard: false, mtu: 0, fec: false, faketcp: true, wireguard_family: None }),
         ("bad-update", Action::SetMeshFaketcp { id: 3, faketcp: true }),
         ("missing", Action::SetMeshFaketcp { id: 999, faketcp: true }),
     ] {

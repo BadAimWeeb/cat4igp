@@ -30,6 +30,7 @@ diesel::table! {
         created_at -> Timestamp,
         auto_wireguard_fec -> Bool,
         auto_wireguard_faketcp -> Bool,
+        wireguard_family -> Text,
     }
 }
 

@@ -64,6 +64,7 @@ export function Meshes({
                 <TableCell>
                   {m.auto_wireguard
                     ? `MTU ${m.mtu}${m.fec ? " · FEC enabled" : ""}${m.faketcp ? " · FakeTCP enabled" : ""}`
+                        + ` · ${m.wireguard_family === "ipv4" ? "IPv4" : m.wireguard_family === "ipv6" ? "IPv6" : "IPv4 + IPv6"}`
                     : "Disabled"}
                 </TableCell>
                 <TableCell>
@@ -198,6 +199,14 @@ export function CreateMesh({
             label="Auto WireGuard"
           />
           <Box sx={{ marginLeft: 3, marginTop: 1, display: "flex", alignItems: "flex-start", flexDirection: "column", gap: 1 }}>
+            <label>
+              Endpoint family{" "}
+              <select name="wireguard_family" defaultValue="both" disabled={disabled || !auto}>
+                <option value="ipv4">IPv4 only</option>
+                <option value="ipv6">IPv6 only</option>
+                <option value="both">IPv4 + IPv6</option>
+              </select>
+            </label>
             <FormControlLabel
               control={<Switch name="fec" disabled={disabled || !auto} />}
               label="Enable FEC for WireGuard only"

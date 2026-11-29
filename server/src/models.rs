@@ -104,6 +104,19 @@ pub struct MeshGroup {
     pub created_at: chrono::NaiveDateTime,
     pub auto_wireguard_fec: bool,
     pub auto_wireguard_faketcp: bool,
+    pub wireguard_family: String,
+}
+
+impl MeshGroup {
+    pub(crate) fn endpoint_families(&self) -> &'static [bool] {
+        if !self.auto_wireguard { return &[]; }
+        match self.wireguard_family.as_str() {
+            "ipv4" => &[false],
+            "ipv6" => &[true],
+            "both" => &[false, true],
+            _ => unreachable!("mesh family constrained by schema"),
+        }
+    }
 }
 
 #[derive(Insertable)]

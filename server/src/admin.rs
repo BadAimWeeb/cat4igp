@@ -75,6 +75,8 @@ pub(crate) enum Action {
         fec: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         faketcp: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wireguard_family: Option<String>,
     },
     SetMeshFec {
         id: i32,
@@ -610,9 +612,9 @@ pub(crate) fn read(
                     Ok(serde_json::json!({"id":id,"name":name,"created_at":created_at,"last_seen":last_seen,"features":features}))
                 }).collect::<Result<Vec<_>, Error>>()?;
             let meshes = mesh_groups::table.select((mesh_groups::id, mesh_groups::name,
-                mesh_groups::auto_wireguard, mesh_groups::auto_wireguard_mtu, mesh_groups::auto_wireguard_fec, mesh_groups::auto_wireguard_faketcp))
-                .load::<(i32, String, bool, i32, bool, bool)>(conn)?.into_iter()
-                .map(|(id, name, auto_wireguard, mtu, fec, faketcp)| serde_json::json!({"id":id,"name":name,"auto_wireguard":auto_wireguard,"mtu":mtu,"fec":fec,"faketcp":faketcp})).collect::<Vec<_>>();
+                mesh_groups::auto_wireguard, mesh_groups::auto_wireguard_mtu, mesh_groups::auto_wireguard_fec, mesh_groups::auto_wireguard_faketcp, mesh_groups::wireguard_family))
+                .load::<(i32, String, bool, i32, bool, bool, String)>(conn)?.into_iter()
+                .map(|(id, name, auto_wireguard, mtu, fec, faketcp, wireguard_family)| serde_json::json!({"id":id,"name":name,"auto_wireguard":auto_wireguard,"mtu":mtu,"fec":fec,"faketcp":faketcp,"wireguard_family":wireguard_family})).collect::<Vec<_>>();
             let memberships = mesh_group_memberships::table
                 .select((mesh_group_memberships::mesh_group_id, mesh_group_memberships::node_id))
                 .load::<(i32, i32)>(conn)?.into_iter()
@@ -779,11 +781,14 @@ pub(crate) fn apply(
                 mtu,
                 fec,
                 faketcp,
+                wireguard_family,
             } => {
+                let family = wireguard_family.as_deref().unwrap_or("both");
                 if !valid_name(name) || (!(1280..=9000).contains(mtu) && (*auto_wireguard || *mtu != 0))
-                    || (!*auto_wireguard && (*fec || *faketcp))
+                    || (!*auto_wireguard && (*fec || *faketcp || wireguard_family.is_some()))
+                    || !matches!(family, "ipv4" | "ipv6" | "both")
                 {
-                    Err("invalid mesh name or MTU".into())
+                    Err("invalid mesh name, MTU, or WireGuard family".into())
                 } else {
                     let id = crate::db::next_management_id(conn, "mesh")?;
                     diesel::insert_into(mesh_groups::table)
@@ -793,6 +798,7 @@ pub(crate) fn apply(
                             mesh_groups::auto_wireguard.eq(auto_wireguard),
                             mesh_groups::auto_wireguard_fec.eq(fec),
                             mesh_groups::auto_wireguard_faketcp.eq(faketcp),
+                            mesh_groups::wireguard_family.eq(family),
                             mesh_groups::auto_wireguard_mtu.eq(if *auto_wireguard {
                                 *mtu
                             } else {
@@ -1912,6 +1918,7 @@ mod tests {
                 mtu: 1420,
                 fec: false,
                 faketcp: false,
+                wireguard_family: None,
             },
         };
         let first = apply(&mut conn, &command).unwrap();
