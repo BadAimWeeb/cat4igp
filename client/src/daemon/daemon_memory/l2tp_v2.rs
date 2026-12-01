@@ -348,11 +348,12 @@ mod tests {
         snapshot.tunnels.push(WireguardTunnelInfo { tunnel_id: 10, peer_node_id: 2, public_key: String::new(), preferred_port: 41000, remote_endpoint: Some("192.0.2.3:41000".into()), local_address: None, local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered, mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0, refresh_mode: Default::default(), refresh: Default::default() });
         // A marker alone cannot prove that an old xl2tpd socket has stopped.
         add_host_address("wgtest", "192.0.2.1".parse().unwrap()).await.unwrap();
-        assert!(memory.reconcile_l2tp_v2(&snapshot).await.unwrap_err().contains("already exists"));
+        let conflict = "L2TPv2 underlay address already assigned: 192.0.2.1 or 192.0.2.2";
+        assert!(memory.reconcile_l2tp_v2(&snapshot).await.unwrap_err().contains(conflict));
         assert!(crate::interface::get_addr("wgtest".into()).await.unwrap().iter().any(|a| a.addr().to_string() == "192.0.2.1"));
         delete_host_address("wgtest", "192.0.2.1".parse().unwrap()).await.unwrap();
         assert!(std::process::Command::new("ip").args(["address", "add", "192.0.2.1/32", "dev", "wgtest"]).status().unwrap().success());
-        assert!(memory.reconcile_l2tp_v2(&snapshot).await.unwrap_err().contains("already exists"));
+        assert!(memory.reconcile_l2tp_v2(&snapshot).await.unwrap_err().contains(conflict));
         assert!(std::process::Command::new("ip").args(["address", "del", "192.0.2.1/32", "dev", "wgtest"]).status().unwrap().success());
         memory.reconcile_l2tp_v2(&snapshot).await.unwrap();
         memory.reconcile_l2tp_v2(&snapshot).await.unwrap();
