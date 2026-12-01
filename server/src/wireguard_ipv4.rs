@@ -16,7 +16,6 @@ pub(crate) fn load(conn: &mut SqliteConnection, id: i32) -> QueryResult<Option<[
 }
 
 pub(crate) fn ensure(conn: &mut SqliteConnection, id: i32) -> QueryResult<[Ipv4Addr; 2]> {
-    use rand08::Rng;
     if let Some(pair) = load(conn, id)? { return Ok(pair); }
     #[derive(QueryableByName)]
     struct Start { #[diesel(sql_type = Text)] address: String }
@@ -25,7 +24,8 @@ pub(crate) fn ensure(conn: &mut SqliteConnection, id: i32) -> QueryResult<[Ipv4A
         UNION SELECT endpoint_peer1 FROM l2tpv3_tunnels UNION SELECT endpoint_peer2 FROM l2tpv3_tunnels")
         .load::<Start>(conn)?.into_iter().filter_map(|row| row.address.parse::<Ipv4Addr>().ok())
         .collect::<std::collections::HashSet<_>>();
-    let start = rand08::rngs::OsRng.gen_range(0..PAIRS);
+    // Applying the same tunnel allocation to the same state must reproduce its addresses.
+    let start = (id as u32).wrapping_mul(0x9e37_79b9) % PAIRS;
     for offset in 0..PAIRS {
         let first = u32::from(Ipv4Addr::new(169, 254, 0, 0)) + FIRST + 2 * ((start + offset) % PAIRS);
         let pair = [Ipv4Addr::from(first), Ipv4Addr::from(first + 1)];
@@ -42,7 +42,7 @@ pub(crate) fn backfill(conn: &mut SqliteConnection) -> QueryResult<()> {
     use crate::schema::wireguard_tunnels as wg;
     conn.immediate_transaction(|conn| {
         let mut affected = std::collections::BTreeSet::new();
-        for (id, first, second) in wg::table.select((wg::id, wg::node_id_peer1, wg::node_id_peer2)).load::<(i32, i32, i32)>(conn)? {
+        for (id, first, second) in wg::table.select((wg::id, wg::node_id_peer1, wg::node_id_peer2)).order(wg::id).load::<(i32, i32, i32)>(conn)? {
             if load(conn, id)?.is_none() {
                 ensure(conn, id)?;
                 affected.extend([first, second]);
