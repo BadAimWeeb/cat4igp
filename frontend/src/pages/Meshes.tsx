@@ -16,12 +16,14 @@ import {
   Dialog,
   DialogTitle,
   DialogContent,
-  DialogContentText,
   DialogActions,
 } from "@mui/material";
 import { ActionMenu } from "../components/Controls";
 import { NumberField } from "../components/NumberField";
 import { integer, type Inventory } from "../api/inventory";
+
+type Mesh = Inventory["meshes"][number];
+type MeshChanges = Partial<Pick<Mesh, "name" | "mtu" | "dedicated_wireguard" | "fec" | "faketcp">>;
 
 export function Meshes({
   meshes,
@@ -29,19 +31,44 @@ export function Meshes({
   confirmed,
   meshName,
   manage,
-  edit,
-  setMtu,
+  save,
 }: {
   meshes: Inventory["meshes"];
   disabled: boolean;
   confirmed: (payload: object, label: string, warning: string) => void;
   meshName: (id: number | null) => string;
   manage: (id: number) => void;
-  edit: (mesh: Inventory["meshes"][number]) => void;
-  setMtu: (id: number, mtu: number) => void;
+  save: (id: number, changes: MeshChanges) => void;
 }) {
-  const [editingMtu, setEditingMtu] = useState<Inventory["meshes"][number]>();
-  const [mtuError, setMtuError] = useState("");
+  const [editing, setEditing] = useState<Mesh>();
+  const [error, setError] = useState("");
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editing || disabled) return;
+    const fields = new FormData(event.currentTarget);
+    const changes: MeshChanges = {};
+    const name = String(fields.get("name"));
+    if (name !== editing.name) changes.name = name;
+    if (editing.auto_wireguard) {
+      const mtu = Number(fields.get("mtu"));
+      if (!integer(mtu) || mtu < 1280 || mtu > 9000) {
+        setError("MTU must be an integer between 1280 and 9000.");
+        return;
+      }
+      if (mtu !== editing.mtu) changes.mtu = mtu;
+      for (const key of ["dedicated_wireguard", "fec", "faketcp"] as const) {
+        const checked = fields.has(key);
+        if (checked !== !!editing[key]) changes[key] = checked;
+      }
+    }
+    try {
+      if (Object.keys(changes).length) save(editing.id, changes);
+      setEditing(undefined);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
   return (
     <>
       <TableContainer>
@@ -51,6 +78,7 @@ export function Meshes({
             <TableRow>
               <TableCell scope="col">Mesh</TableCell>
               <TableCell scope="col">Auto WireGuard</TableCell>
+              <TableCell scope="col">Auto L2TP</TableCell>
               <TableCell scope="col">Actions</TableCell>
             </TableRow>
           </TableHead>
@@ -64,8 +92,15 @@ export function Meshes({
                 <TableCell>
                   {m.auto_wireguard
                     ? `MTU ${m.mtu}${m.fec ? " · FEC enabled" : ""}${m.faketcp ? " · FakeTCP enabled" : ""}`
+                        + (m.dedicated_wireguard ? " · Dedicated" : "")
                         + ` · ${m.wireguard_family === "ipv4" ? "IPv4" : m.wireguard_family === "ipv6" ? "IPv6" : "IPv4 + IPv6"}`
                     : "Disabled"}
+                </TableCell>
+                <TableCell>
+                  {[
+                    ...(m.auto_l2tp_v2 ? [`L2TPv2${m.auto_l2tp_v2_mtu ? ` (MTU ${m.auto_l2tp_v2_mtu})` : ""}`] : []),
+                    ...(m.auto_l2tp_v3 ? [`L2TPv3${m.auto_l2tp_v3_mtu ? ` (MTU ${m.auto_l2tp_v3_mtu})` : ""}`] : []),
+                  ].join(" · ") || "Disabled"}
                 </TableCell>
                 <TableCell>
                   <ActionMenu
@@ -77,28 +112,10 @@ export function Meshes({
                         onClick: () => manage(m.id),
                       },
                       {
-                        label: `Rename mesh #${m.id}`,
+                        label: "Edit mesh…",
                         icon: "edit",
-                        onClick: () => edit(m),
+                        onClick: () => { setError(""); setEditing(m); },
                       },
-                      ...(m.auto_wireguard ? [{
-                        label: "Update WireGuard MTU…",
-                        onClick: () => { setMtuError(""); setEditingMtu(m); },
-                      }, {
-                        label: `${m.fec ? "Disable" : "Enable"} FEC for all WireGuard tunnels…`,
-                        onClick: () => confirmed(
-                          { action: "set_mesh_fec", id: m.id, fec: !m.fec },
-                          `${m.fec ? "Disable" : "Enable"} WireGuard FEC for ${meshName(m.id)}`,
-                          "Applies only to current and future IPv4 and IPv6 WireGuard tunnels in this mesh. Other protocols use their own FEC settings. Existing WireGuard tunnels restart as clients converge. Shared tunnels keep FEC if another mesh or their explicit setting requires it.",
-                        ),
-                      }, {
-                        label: `${m.faketcp ? "Disable" : "Enable"} FakeTCP for all WireGuard tunnels…`,
-                        onClick: () => confirmed(
-                          { action: "set_mesh_faketcp", id: m.id, faketcp: !m.faketcp },
-                          `${m.faketcp ? "Disable" : "Enable"} WireGuard FakeTCP for ${meshName(m.id)}`,
-                          "Applies to current and future WireGuard tunnels in this mesh. Linux clients need raw socket privileges and nftables. Tunnels restart as clients converge. Shared tunnels keep FakeTCP if another mesh or their explicit setting requires it.",
-                        ),
-                      }] : []),
                       {
                         label: `Delete ${meshName(m.id)}…`,
                         icon: "delete",
@@ -118,48 +135,46 @@ export function Meshes({
         </Table>
       </TableContainer>
       {!meshes.length && <p className="empty">No meshes created yet.</p>}
-      <Dialog
-        open={!!editingMtu}
-        onClose={() => setEditingMtu(undefined)}
-        aria-labelledby="mesh-mtu-title"
-        aria-describedby="mesh-mtu-description"
-      >
-        <DialogTitle id="mesh-mtu-title">WireGuard MTU · {editingMtu?.name}</DialogTitle>
+      <Dialog open={!!editing} onClose={() => setEditing(undefined)} aria-labelledby="edit-mesh-title" fullWidth maxWidth="sm">
+        <DialogTitle id="edit-mesh-title">Edit mesh #{editing?.id}</DialogTitle>
         <DialogContent>
-          <DialogContentText id="mesh-mtu-description" sx={{ mb: 2 }}>
-            Updates current and future IPv4 and IPv6 WireGuard tunnels in this mesh as clients converge.
-            Shared tunnels also change, even if another mesh or a manual intent uses them.
-            The latest explicit mesh MTU update wins.
-          </DialogContentText>
-          {mtuError && <Alert severity="error">{mtuError}</Alert>}
-          {editingMtu && (
-            <form id="mesh-mtu-form" onSubmit={(event) => {
-              event.preventDefault();
-              if (disabled) return;
-              const mtu = Number(new FormData(event.currentTarget).get("mtu"));
-              if (!integer(mtu) || mtu < 1280 || mtu > 9000) {
-                setMtuError("MTU must be an integer between 1280 and 9000.");
-                return;
-              }
-              setMtu(editingMtu.id, mtu);
-              setEditingMtu(undefined);
-            }}>
-              <NumberField
-                key={editingMtu.id}
-                label="WireGuard MTU"
-                name="mtu"
-                min={1280}
-                max={9000}
-                defaultValue={editingMtu.mtu}
-                disabled={disabled}
-                required
-              />
-            </form>
+          {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+          {editing && (
+            <Box component="form" id="edit-mesh-form" onSubmit={submit} sx={{ pt: 1, display: "grid", gap: 2 }}>
+              <TextField autoFocus fullWidth size="small" label="Mesh name" name="name" defaultValue={editing.name}
+                required disabled={disabled} slotProps={{ htmlInput: { maxLength: 256 } }} />
+              {editing.auto_wireguard && (
+                <Box component="fieldset" disabled={disabled} sx={{ m: 0, p: 0, border: 0, display: "grid", gap: 1 }}>
+                  <Box component="legend" sx={{ mb: 1, fontWeight: 500 }}>Auto WireGuard</Box>
+                  <Box sx={{ justifySelf: "start" }}>
+                    <NumberField size="small" label="WireGuard MTU" name="mtu" min={1280} max={9000}
+                      defaultValue={editing.mtu} disabled={disabled} required />
+                  </Box>
+                  <Box>
+                    <FormControlLabel control={<Switch name="dedicated_wireguard" defaultChecked={editing.dedicated_wireguard} disabled={disabled} />}
+                      label="Use dedicated WireGuard tunnels (do not share)" />
+                  </Box>
+                  <Box>
+                    <FormControlLabel control={<Switch name="fec" defaultChecked={editing.fec} disabled={disabled} />}
+                      label="Enable FEC for WireGuard only" />
+                  </Box>
+                  <Box>
+                    <FormControlLabel control={<Switch name="faketcp" defaultChecked={editing.faketcp} disabled={disabled} />}
+                      label="Enable FakeTCP for WireGuard only" />
+                    <Box component="small" className="muted" sx={{ display: "block" }}>Linux clients need raw socket privileges and nftables.</Box>
+                  </Box>
+                  <Alert severity="warning">
+                    Changing MTU or sharing can move this mesh and its Auto L2TP tunnels to different links. Other owners keep their links.
+                    Shared links keep FEC or FakeTCP if another owner requires it. Traffic may be interrupted while clients reconnect.
+                  </Alert>
+                </Box>
+              )}
+            </Box>
           )}
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setEditingMtu(undefined)}>Cancel</Button>
-          <Button variant="contained" type="submit" form="mesh-mtu-form" disabled={disabled}>Save MTU</Button>
+          <Button onClick={() => setEditing(undefined)}>Cancel</Button>
+          <Button variant="contained" type="submit" form="edit-mesh-form" disabled={disabled}>Save</Button>
         </DialogActions>
       </Dialog>
     </>
@@ -174,6 +189,8 @@ export function CreateMesh({
   createMesh: (event: FormEvent<HTMLFormElement>) => void;
 }) {
   const [auto, setAuto] = useState(true);
+  const [v2, setV2] = useState(false);
+  const [v3, setV3] = useState(false);
   return (
     <Paper component="section" className="panel">
       <h2>Create mesh</h2>
@@ -199,14 +216,23 @@ export function CreateMesh({
             label="Auto WireGuard"
           />
           <Box sx={{ marginLeft: 3, marginTop: 1, display: "flex", alignItems: "flex-start", flexDirection: "column", gap: 1 }}>
-            <label>
-              Endpoint family{" "}
-              <select name="wireguard_family" defaultValue="both" disabled={disabled || !auto}>
-                <option value="ipv4">IPv4 only</option>
-                <option value="ipv6">IPv6 only</option>
-                <option value="both">IPv4 + IPv6</option>
-              </select>
-            </label>
+            <TextField
+              select
+              label="Endpoint family"
+              name="wireguard_family"
+              size="small"
+              defaultValue="both"
+              disabled={disabled || !auto}
+              slotProps={{ select: { native: true }, inputLabel: { shrink: true } }}
+            >
+              <option value="ipv4">IPv4 only</option>
+              <option value="ipv6">IPv6 only</option>
+              <option value="both">IPv4 + IPv6</option>
+            </TextField>
+            <FormControlLabel
+              control={<Switch name="dedicated_wireguard" disabled={disabled || !auto} />}
+              label="Use dedicated WireGuard tunnels (do not share)"
+            />
             <FormControlLabel
               control={<Switch name="fec" disabled={disabled || !auto} />}
               label="Enable FEC for WireGuard only"
@@ -227,6 +253,16 @@ export function CreateMesh({
               defaultValue={1420}
               required={auto}
             />
+            <FormControlLabel
+              control={<Switch name="auto_l2tp_v2" checked={v2} onChange={e => setV2(e.target.checked)} disabled={disabled || !auto} />}
+              label="Auto L2TPv2 via WireGuard"
+            />
+            {auto && v2 && <NumberField size="small" name="auto_l2tp_v2_mtu" label="L2TPv2 MTU (optional)" min={1280} max={65000} disabled={disabled} />}
+            <FormControlLabel
+              control={<Switch name="auto_l2tp_v3" checked={v3} onChange={e => setV3(e.target.checked)} disabled={disabled || !auto} />}
+              label="Auto L2TPv3 via WireGuard"
+            />
+            {auto && v3 && <NumberField size="small" name="auto_l2tp_v3_mtu" label="L2TPv3 MTU (optional)" min={576} max={65477} disabled={disabled} />}
           </Box>
         </fieldset>
         <div style={{ display: "flex", justifyContent: "flex-end" }}>

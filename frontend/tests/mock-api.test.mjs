@@ -132,7 +132,8 @@ try {
   assert.deepEqual((await action(mtuAction, mtuKey)).data, mtuResult);
   const mtuInventory = inventoryFrom((await call("/admin/inventory")).data);
   assert.equal(mtuInventory.meshes[0].mtu, 1380);
-  assert.equal(mtuInventory.tunnels[0].mtu, 1380);
+  assert.equal(mtuInventory.tunnels.find(t => t.id === 1).mtu, 1420);
+  assert.equal(mtuInventory.tunnels.find(t => t.intents.some(i => i.mesh_id === 1)).mtu, 1380);
   assert.deepEqual((await action(mtuAction)).data.affected_nodes, []);
   await action({ ...mtuAction, mtu: 1400 }, mtuKey, 409);
   for (const mtu of [1279, 9001, 1380.5, "1380", null])
@@ -140,6 +141,31 @@ try {
   await action({ ...mtuAction, id: first.mesh_id }, randomUUID(), 409);
   await action({ ...mtuAction, id: 999 }, randomUUID(), 404);
   await action({ ...mtuAction, extra: true }, randomUUID(), 400);
+  const sharing = { action: "set_mesh_wireguard_sharing", id: 1, dedicated_wireguard: true };
+  const meshLink = () => api.state.inventory.tunnels.find(t => t.intents.some(i => i.mesh_id === 1));
+  const manual = { action: "create_wireguard_tunnel", node_id_peer1: 2, node_id_peer2: 1, ipv6: false, mtu: 1380 };
+  const original = meshLink().id;
+  await action(manual);
+  await action(sharing);
+  assert.equal(inventoryFrom((await call("/admin/inventory")).data).meshes[0].dedicated_wireguard, true);
+  const dedicated = meshLink().id;
+  assert.notEqual(dedicated, original);
+  assert.deepEqual(meshLink().intents, [{ kind: "mesh", mesh_id: 1 }]);
+  assert.deepEqual((await action(sharing)).data.affected_nodes, []);
+  await action({ ...sharing, dedicated_wireguard: false });
+  assert.equal(meshLink().id, original);
+  assert.ok(!api.state.inventory.tunnels.some(t => t.id === dedicated));
+  await action({ action: "remove_tunnel_intent", tunnel_id: original, kind: "manual" });
+  await action({ ...sharing, id: first.mesh_id }, randomUUID(), 409);
+  const beforeEdit = structuredClone(api.state.inventory);
+  const editMesh = { action: "update_mesh", id: 1, name: "Edited", mtu: 1390, dedicated_wireguard: true, fec: true, faketcp: true };
+  await action({ ...editMesh, mtu: 1279 }, randomUUID(), 409);
+  assert.deepEqual(api.state.inventory, beforeEdit);
+  await action(editMesh);
+  const edited = inventoryFrom((await call("/admin/inventory")).data).meshes[0];
+  assert.deepEqual([edited.name, edited.mtu, edited.dedicated_wireguard, edited.fec, edited.faketcp], ["Edited", 1390, true, true, true]);
+  assert.equal(meshLink().mtu, 1390);
+  await action({ ...editMesh, name: beforeEdit.meshes[0].name, mtu: 1380, dedicated_wireguard: false, fec: false, faketcp: false });
   const fecKey = randomUUID();
   const fecAction = { action: "set_mesh_fec", id: 1, fec: true };
   const fecResult = (await action(fecAction, fecKey)).data;
@@ -171,10 +197,11 @@ try {
   const fakeResult = (await action(fakeAction, fakeKey)).data;
   assert.deepEqual((await action(fakeAction, fakeKey)).data, fakeResult);
   assert.equal(inventoryFrom((await call("/admin/inventory")).data).meshes[0].faketcp, true);
-  await action({ ...refresh, mode: "proxy" }, randomUUID(), 409);
-  assert.equal(inventoryFrom((await call("/admin/inventory")).data).tunnels[0].refresh_mode, "current");
-  await action({ ...refresh, mode: "dual_link" });
-  await action({ ...refresh, mode: "current" });
+  const meshRefresh = { ...refresh, tunnel_id: meshLink().id };
+  await action({ ...meshRefresh, mode: "proxy" }, randomUUID(), 409);
+  assert.equal(inventoryFrom((await call("/admin/inventory")).data).tunnels.find(t => t.id === meshRefresh.tunnel_id).refresh_mode ?? "current", "current");
+  await action({ ...meshRefresh, mode: "dual_link" });
+  await action({ ...meshRefresh, mode: "current" });
   await action({ ...fakeAction, faketcp: false }, fakeKey, 409);
   await action({ ...fakeAction, faketcp: "true" }, randomUUID(), 409);
   await action({ ...fakeAction, id: first.mesh_id }, randomUUID(), 409);
@@ -264,7 +291,8 @@ try {
     tunnel_id: 1,
     kind: "legacy",
   });
-  assert.equal(api.state.inventory.tunnels[0].intents.length, 1);
+  assert.equal(api.state.inventory.tunnels.length, 1);
+  assert.deepEqual(api.state.inventory.tunnels[0].intents, [{kind: "mesh", mesh_id: 1}]);
   await action({ action: "remove_membership", mesh_id: 1, node_id: 2 });
   assert.equal(api.state.inventory.tunnels.length, 0);
   await action({ action: "delete_node", id: 3 });

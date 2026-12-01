@@ -109,6 +109,7 @@ impl Daemon {
             wireguard, l2tp_v2: l2tp && executable_in_path("xl2tpd", path.as_deref()) && executable_in_path("pppd", path.as_deref()), l2tp_v3: l2tp,
             faketcp: wireguard && linux && executable_in_path("nft", path.as_deref()), fec: wireguard,
             refresh_proxy: wireguard, refresh_dual_link: wireguard && linux,
+            wireguard_stats: wireguard,
         }
     }
 
@@ -1020,6 +1021,14 @@ impl Daemon {
                     .await?;
                 self.reconcile_refresh(&mut config, &snapshot).await?;
                 self.report_connectivity().await;
+                if features.wireguard_stats {
+                    let stats = self.memory.live_wireguard_stats().await;
+                    for batch in stats.chunks(cat4igp_shared::control::WIREGUARD_STATS_BATCH) {
+                        if !matches!(plane.request(ControlRequest::WireguardStats(batch.to_vec())).await, Ok(ControlResponse::Accepted)) {
+                            break;
+                        }
+                    }
+                }
                 self.cache_topology(&mut config, &snapshot).await?;
                 if self.memory.disconnected_tunnel_ids().await.is_empty() {
                     self.memory.set_last_poll_error(None).await;

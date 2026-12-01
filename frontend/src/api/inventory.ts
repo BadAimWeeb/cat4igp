@@ -6,7 +6,8 @@ type Node = {
   last_seen: string | null;
   features?: Features | null;
 };
-type Mesh = { id: number; name: string; auto_wireguard: boolean; mtu: number; fec: boolean; faketcp?: boolean; wireguard_family?: "ipv4" | "ipv6" | "both" };
+type Mesh = MeshPolicies & { id: number; name: string; auto_wireguard: boolean; mtu: number; fec: boolean; faketcp?: boolean; wireguard_family?: "ipv4" | "ipv6" | "both" };
+type MeshPolicies = { dedicated_wireguard?: boolean; auto_l2tp_v2?: boolean; auto_l2tp_v3?: boolean; auto_l2tp_v2_mtu?: number; auto_l2tp_v3_mtu?: number };
 type Membership = { mesh_id: number; node_id: number };
 type Invite = {
   id: number;
@@ -17,12 +18,24 @@ type Invite = {
   mesh_id: number | null;
 };
 type Intent = { kind: "mesh" | "legacy" | "manual"; mesh_id: number | null };
+type WireguardLive = {
+  peer_endpoint: string | null;
+  local_bridge: boolean;
+  last_handshake_ms: number | null;
+  reported_at_ms: number;
+  rx_bytes: string;
+  tx_bytes: string;
+};
 type Tunnel = {
   id: number;
   node_id_peer1: number;
   node_id_peer2: number;
   endpoint_peer1?: string | null;
   endpoint_peer2?: string | null;
+  live_peer1?: WireguardLive;
+  live_peer2?: WireguardLive;
+  address_peer1?: string | null;
+  address_peer2?: string | null;
   ipv6: boolean;
   mtu: number;
   refresh_mode?: "current" | "proxy" | "dual_link";
@@ -66,6 +79,15 @@ const rows = (
       row && typeof row === "object" && !Array.isArray(row) && check(row),
   );
 
+const liveReport = (value: unknown) => {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object") return false;
+  const r = value as Record<string, unknown>;
+  const counter = (v: unknown) => typeof v === "string" && /^\d{1,20}$/.test(v);
+  return nullableText(r.peer_endpoint) && typeof r.local_bridge === "boolean" &&
+    nullableInteger(r.last_handshake_ms) && integer(r.reported_at_ms) && counter(r.rx_bytes) && counter(r.tx_bytes);
+};
+
 export function inventoryFrom(value: unknown): Inventory {
   if (!value || typeof value !== "object")
     throw new Error("Invalid inventory response.");
@@ -88,6 +110,11 @@ export function inventoryFrom(value: unknown): Inventory {
         typeof r.auto_wireguard === "boolean" &&
         typeof r.fec === "boolean" &&
         (r.faketcp === undefined || typeof r.faketcp === "boolean") &&
+        (r.auto_l2tp_v2 === undefined || typeof r.auto_l2tp_v2 === "boolean") &&
+        (r.auto_l2tp_v3 === undefined || typeof r.auto_l2tp_v3 === "boolean") &&
+        (r.dedicated_wireguard === undefined || typeof r.dedicated_wireguard === "boolean") &&
+        (r.auto_l2tp_v2_mtu === undefined || integer(r.auto_l2tp_v2_mtu)) &&
+        (r.auto_l2tp_v3_mtu === undefined || integer(r.auto_l2tp_v3_mtu)) &&
         (r.wireguard_family === undefined || r.wireguard_family === "ipv4" || r.wireguard_family === "ipv6" || r.wireguard_family === "both") &&
         integer(r.mtu),
     ) ||
@@ -110,6 +137,9 @@ export function inventoryFrom(value: unknown): Inventory {
         integer(r.node_id_peer2) &&
         (r.endpoint_peer1 === undefined || nullableText(r.endpoint_peer1)) &&
         (r.endpoint_peer2 === undefined || nullableText(r.endpoint_peer2)) &&
+        liveReport(r.live_peer1) && liveReport(r.live_peer2) &&
+        (r.address_peer1 === undefined || nullableText(r.address_peer1)) &&
+        (r.address_peer2 === undefined || nullableText(r.address_peer2)) &&
         typeof r.ipv6 === "boolean" &&
         integer(r.mtu) &&
         (r.refresh_mode === undefined || r.refresh_mode === "current" || r.refresh_mode === "proxy" || r.refresh_mode === "dual_link") &&

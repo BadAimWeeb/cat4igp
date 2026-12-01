@@ -230,6 +230,12 @@ fn fresh_network_rejects_old_control_peer_and_unused_invitation() {
     assert!(matches!(crate::db::apply_enrollment(&mut old, &old_command).unwrap().0, ControlResponse::Enrolled(_)));
     let old_identity = crate::db::control_identity_for_peer(&mut old, &peer.to_string()).unwrap();
     let old_revision = old_identity.topology_revision;
+    // Even a poll rejected for missing feature negotiation proves the node is alive.
+    let before = chrono::Utc::now().naive_utc();
+    let _ = control_response(&mut old, &peer, &old_signing, &old_controller,
+        "old-network", ControlRequest::Snapshot);
+    let seen = crate::db::get_node_list(&mut old).unwrap()[0].last_seen.unwrap();
+    assert!(seen >= before && seen <= chrono::Utc::now().naive_utc());
     let (response, pushes) = control_response(&mut fresh, &peer, &fresh_signing, &fresh_controller,
         "fresh-network", ControlRequest::Snapshot);
     assert!(matches!(response, ControlResponse::Rejected(reason) if reason == "unknown control identity"));

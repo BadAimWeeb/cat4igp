@@ -635,7 +635,10 @@ mod tests {
         value.local_address = if initiator { "10.241.0.1" } else { "10.241.0.2" }.into();
         value.remote_address = if initiator { "10.241.0.2" } else { "10.241.0.1" }.into();
         value.local_port = 31701; value.remote_port = 31701; value.initiator = initiator;
-        if std::env::var_os("CAT4IGP_PPP_TEST_JUMBO").is_some() { value.mtu = 9000; value.wireguard_tunnel_id = Some(1); }
+        let mtu = std::env::var("CAT4IGP_PPP_TEST_MTU").ok().map(|v| v.parse::<u16>().unwrap())
+            .unwrap_or_else(|| if std::env::var_os("CAT4IGP_PPP_TEST_JUMBO").is_some() { 9000 } else { 1400 });
+        value.mtu = mtu.into();
+        if std::env::var_os("CAT4IGP_PPP_TEST_POLICY").is_some() { value.wireguard_tunnel_id = Some(1); }
         let mut policy = if std::env::var_os("CAT4IGP_PPP_TEST_POLICY").is_some() {
             let local = value.local_endpoint.parse().unwrap();
             let remote = value.remote_endpoint.parse().unwrap();
@@ -648,19 +651,15 @@ mod tests {
         tunnel.setup().await.unwrap();
         let connected = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                let expected_mtu = if std::env::var_os("CAT4IGP_PPP_TEST_JUMBO").is_some() { "9000" } else { "1400" };
+                let expected_mtu = mtu.to_string();
                 let address = if initiator { "10.241.0.1" } else { "10.241.0.2" };
                 let configured = std::process::Command::new("ip").args(["-4", "-o", "address", "show", "dev", "catppptest"]).output().is_ok_and(|output| output.status.success() && String::from_utf8_lossy(&output.stdout).split_whitespace().any(|word| word == address || word.starts_with(&format!("{address}/"))));
                 if tunnel.is_connected().unwrap() && configured && std::fs::read_to_string("/sys/class/net/catppptest/mtu").is_ok_and(|mtu| mtu.trim() == expected_mtu) { break; }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         }).await;
-        if connected.is_ok() && std::env::var_os("CAT4IGP_PPP_TEST_JUMBO").is_some() {
-            let mtu = std::fs::read_to_string("/sys/class/net/catppptest/mtu").unwrap();
-            assert_eq!(mtu.trim(), "9000");
-        }
         let ping = if initiator && connected.is_ok() {
-            Some(tokio::process::Command::new("ping").args(["-c", "3", "-w", "12", "-W", "2", "-s", if std::env::var_os("CAT4IGP_PPP_TEST_JUMBO").is_some() { "8000" } else { "56" }, "-M", "do", "-I", "catppptest", "10.241.0.2"]).status().await.unwrap())
+            Some(tokio::process::Command::new("ping").args(["-c", "3", "-w", "12", "-W", "2", "-s", &(mtu - 28).to_string(), "-M", "do", "-I", "catppptest", "10.241.0.2"]).status().await.unwrap())
         } else {
             if connected.is_ok() { tokio::time::sleep(std::time::Duration::from_secs(40)).await; }
             None

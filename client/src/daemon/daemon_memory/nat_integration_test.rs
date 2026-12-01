@@ -55,6 +55,7 @@ async fn kernel_wireguard_static_udp_forward() {
         let info = WireguardTunnelInfo {
             tunnel_id: 0x4344, peer_node_id: if a { 2 } else { 1 }, public_key: public.clone(),
             preferred_port: 51820, remote_endpoint: Some(if a { "192.0.2.2:51820" } else { "192.0.2.1:51820" }.into()),
+            local_address: None,
             local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered,
             mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0,
             refresh_mode: RefreshMode::Current, refresh: Default::default(),

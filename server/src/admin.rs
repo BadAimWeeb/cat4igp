@@ -67,6 +67,11 @@ pub(crate) enum Action {
     InvalidateInvite {
         id: i32,
     },
+    CreateWireguardTunnel {
+        node_id_peer1: i32, node_id_peer2: i32, mtu: i32, ipv6: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force_duplicate: bool,
+    },
     CreateMesh {
         name: String,
         auto_wireguard: bool,
@@ -77,6 +82,29 @@ pub(crate) enum Action {
         faketcp: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wireguard_family: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_l2tp_v2: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_l2tp_v3: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_l2tp_v2_mtu: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_l2tp_v3_mtu: Option<i32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dedicated_wireguard: bool,
+    },
+    UpdateMesh {
+        id: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mtu: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dedicated_wireguard: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fec: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        faketcp: Option<bool>,
     },
     SetMeshFec {
         id: i32,
@@ -89,6 +117,10 @@ pub(crate) enum Action {
     SetMeshMtu {
         id: i32,
         mtu: i32,
+    },
+    SetMeshWireguardSharing {
+        id: i32,
+        dedicated_wireguard: bool,
     },
     AddMembership {
         mesh_id: i32,
@@ -108,6 +140,7 @@ pub(crate) enum Action {
         tunnel_id: i32,
         kind: IntentKind,
     },
+    DeleteWireguardTunnel { tunnel_id: i32 },
     SetTunnelRefreshMode { tunnel_id: i32, mode: cat4igp_shared::control::RefreshMode },
     CreateL2tpTunnel {
         node_id_peer1: i32, node_id_peer2: i32,
@@ -213,6 +246,23 @@ fn tunnel_ports_in_use(conn: &mut diesel::SqliteConnection, peers: [(i32, u16); 
 }
 
 
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+}
+
+fn mesh_uses_proxy(conn: &mut diesel::SqliteConnection, mesh: i32, mtu: Option<i32>) -> Result<bool, Error> {
+    use diesel::prelude::*;
+    let mut links = wireguard_tunnels::table.inner_join(tunnel_intents::table.on(tunnel_intents::tunnel_id.eq(wireguard_tunnels::id)))
+        .filter(tunnel_intents::kind.eq("mesh")).filter(tunnel_intents::mesh_id.eq(mesh)).select(wireguard_tunnels::id).into_boxed();
+    if let Some(mtu) = mtu { links = links.filter(wireguard_tunnels::mtu.eq(mtu)); }
+    for id in links.load::<i32>(conn)? {
+        if crate::refresh::load(conn, id)?.mode == cat4igp_shared::control::RefreshMode::Proxy {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn topology_mutation(
     conn: &mut diesel::SqliteConnection,
     command: &Mutation,
@@ -226,16 +276,24 @@ fn topology_mutation(
             || !(*node_id > 0
                 && diesel::select(exists(nodes::table.find(node_id))).get_result::<bool>(conn)?))
         .then_some("node or mesh not found"),
-        Action::DeleteMesh { id } | Action::SetMeshFec { id, .. } | Action::SetMeshFaketcp { id, .. } | Action::SetMeshMtu { id, .. } => (!(*id > 0
+        Action::DeleteMesh { id } | Action::UpdateMesh { id, .. } | Action::SetMeshFec { id, .. } | Action::SetMeshFaketcp { id, .. }
+        | Action::SetMeshMtu { id, .. } | Action::SetMeshWireguardSharing { id, .. } => (!(*id > 0
             && diesel::select(exists(mesh_groups::table.find(id))).get_result::<bool>(conn)?))
         .then_some("mesh not found"),
         Action::DeleteNode { id } => (!(*id > 0
             && diesel::select(exists(nodes::table.find(id))).get_result::<bool>(conn)?))
         .then_some("node not found"),
-        Action::RemoveTunnelIntent { tunnel_id, .. } | Action::SetTunnelRefreshMode { tunnel_id, .. } => (!(*tunnel_id > 0
+        Action::DeleteWireguardTunnel { tunnel_id } | Action::RemoveTunnelIntent { tunnel_id, .. } | Action::SetTunnelRefreshMode { tunnel_id, .. } => (!(*tunnel_id > 0
             && diesel::select(exists(wireguard_tunnels::table.find(tunnel_id)))
                 .get_result::<bool>(conn)?))
         .then_some("tunnel not found"),
+        Action::CreateWireguardTunnel { node_id_peer1, node_id_peer2, mtu, .. } => {
+            if !(1280..=9000).contains(mtu) { return Ok(Err("invalid WireGuard MTU".into())); }
+            (node_id_peer1 == node_id_peer2 || *node_id_peer1 <= 0 || *node_id_peer2 <= 0
+                || !diesel::select(exists(nodes::table.find(node_id_peer1))).get_result::<bool>(conn)?
+                || !diesel::select(exists(nodes::table.find(node_id_peer2))).get_result::<bool>(conn)?)
+                .then_some("node not found or identical")
+        }
         Action::CreateL2tpTunnel { node_id_peer1, node_id_peer2, .. } | Action::CreateL2tpV2Tunnel { node_id_peer1, node_id_peer2, .. } => (node_id_peer1 == node_id_peer2 || *node_id_peer1 <= 0 || *node_id_peer2 <= 0 || !diesel::select(exists(nodes::table.find(node_id_peer1))).get_result::<bool>(conn)? || !diesel::select(exists(nodes::table.find(node_id_peer2))).get_result::<bool>(conn)?).then_some("node not found or identical"),
         Action::DeleteL2tpTunnel { id } => (!crate::db::l2tp_rows(conn)?.iter().any(|row| row.id == *id)).then_some("L2TP tunnel not found"),
         Action::DeleteL2tpV2Tunnel { id } => (!crate::db::l2tp_v2_rows(conn)?.iter().any(|row| row.id == *id)).then_some("L2TPv2 tunnel not found"),
@@ -243,6 +301,17 @@ fn topology_mutation(
     };
     if let Some(message) = missing {
         return Ok(Err(message.into()));
+    }
+    if let Action::DeleteWireguardTunnel { tunnel_id } = &command.action {
+        if diesel::select(exists(tunnel_intents::table.filter(tunnel_intents::tunnel_id.eq(tunnel_id))
+            .filter(tunnel_intents::kind.eq("mesh")))).get_result::<bool>(conn)? {
+            return Ok(Err("WireGuard tunnel is owned by a mesh".into()));
+        }
+    }
+    if let Action::DeleteL2tpTunnel { id } | Action::DeleteL2tpV2Tunnel { id } = &command.action {
+        if crate::mesh_l2tp::is_managed(conn, *id)? {
+            return Ok(Err("L2TP tunnel is owned by an automatic mesh policy".into()));
+        }
     }
     if let Action::SetTunnelRefreshMode { tunnel_id, mode } = &command.action {
         let state = crate::refresh::load(conn, *tunnel_id)?;
@@ -279,23 +348,29 @@ fn topology_mutation(
         }
     }
     if let Action::CreateL2tpV2Tunnel { node_id_peer1, node_id_peer2, endpoint_peer1, endpoint_peer2, udp_port_peer1, udp_port_peer2, address_peer1, address_peer2, secret, mtu, wireguard_tunnel_id } = &command.action {
-        let ipv4 = |s: &str| s.parse::<std::net::Ipv4Addr>().ok().filter(|v| !v.is_unspecified() && !v.is_multicast() && !v.is_broadcast() && !v.is_loopback() && !v.is_link_local() && v.octets()[0] != 0 && v.octets()[0] < 240);
+        let ipv4 = |s: &str| s.parse::<std::net::Ipv4Addr>().ok().filter(|v| !v.is_unspecified() && !v.is_multicast() && !v.is_broadcast() && !v.is_loopback() && v.octets()[0] != 0 && v.octets()[0] < 240);
         let (a, b) = (ipv4(endpoint_peer1), ipv4(endpoint_peer2));
-        let (p, q) = (ipv4(address_peer1), ipv4(address_peer2));
+        let ppp = |s: &str| ipv4(s).filter(|ip| !ip.is_link_local());
+        let (p, q) = (ppp(address_peer1), ppp(address_peer2));
         if a.is_none() || b.is_none() || a == b || p.is_none() || q.is_none() || p == q || *udp_port_peer1 == 0 || *udp_port_peer2 == 0 || !(1280..=if wireguard_tunnel_id.is_some() { 65000 } else { 1500 }).contains(mtu) || secret.is_empty() || secret.len() > 255 || !secret.bytes().all(|b| (b'!'..=b'~').contains(&b) && !matches!(b, b'"' | b'\\' | b'#')) {
             return Ok(Err("invalid L2TPv2 endpoints, PPP addresses, secret or MTU".into()));
         }
         if let Some(id) = wireguard_tunnel_id {
             if !crate::tunnel::supports_underlay(conn, *id, (*node_id_peer1, *node_id_peer2), "wireguard")? { return Ok(Err("WireGuard tunnel must connect the same nodes".into())); }
             let endpoints = [a.unwrap(), b.unwrap()];
-            if crate::db::l2tp_v2_rows(conn)?.iter().filter(|r| r.wireguard_tunnel_id.is_some()).any(|r| [&r.endpoint_peer1, &r.endpoint_peer2].iter().any(|s| s.parse::<std::net::Ipv4Addr>().ok().is_some_and(|ip| endpoints.contains(&ip))))
-                || crate::db::all_l2tp_rows(conn)?.iter().filter(|r| r.wireguard_tunnel_id.is_some()).any(|r| [&r.endpoint_peer1, &r.endpoint_peer2].iter().any(|s| s.parse::<std::net::Ipv4Addr>().ok().is_some_and(|ip| endpoints.contains(&ip)))) {
-                return Ok(Err("WireGuard L2TP address already in use".into()));
+            let managed = crate::mesh_l2tp::matches_managed_pair(conn, *id, *node_id_peer1, endpoints.map(Into::into))?;
+            if !managed && (endpoints.iter().any(|ip| ip.is_link_local())
+                || crate::db::l2tp_v2_rows(conn)?.iter().filter(|r| r.wireguard_tunnel_id.is_some()).any(|r| [&r.endpoint_peer1, &r.endpoint_peer2].iter().any(|s| s.parse::<std::net::Ipv4Addr>().ok().is_some_and(|ip| endpoints.contains(&ip))))
+                || crate::db::all_l2tp_rows(conn)?.iter().filter(|r| r.wireguard_tunnel_id.is_some()).any(|r| [&r.endpoint_peer1, &r.endpoint_peer2].iter().any(|s| s.parse::<std::net::Ipv4Addr>().ok().is_some_and(|ip| endpoints.contains(&ip))))) {
+                return Ok(Err("WireGuard L2TP address unavailable for this tunnel".into()));
             }
             let outer = wireguard_tunnels::table.select((wireguard_tunnels::endpoint_peer1, wireguard_tunnels::endpoint_peer2)).load::<(Option<String>, Option<String>)>(conn)?;
             if outer.iter().flat_map(|(x,y)| [x,y]).flatten().filter_map(|s| s.parse::<std::net::SocketAddr>().ok()).any(|s| matches!(s.ip(), std::net::IpAddr::V4(ip) if endpoints.contains(&ip))) {
                 return Ok(Err("WireGuard L2TP address conflicts with an outer endpoint".into()));
             }
+        }
+        if wireguard_tunnel_id.is_none() && [a.unwrap(), b.unwrap()].iter().any(|ip| ip.is_link_local()) {
+            return Ok(Err("link-local L2TPv2 endpoints require their managed WireGuard tunnel".into()));
         }
         if tunnel_ports_in_use(conn, [(*node_id_peer1, *udp_port_peer1), (*node_id_peer2, *udp_port_peer2)])? { return Ok(Err("L2TP UDP port already used on node".into())); }
     }
@@ -313,19 +388,25 @@ fn topology_mutation(
         match (security_mode.as_str(), wireguard_tunnel_id) {
             ("pure", None) => {},
             ("wireguard", Some(id)) => {
-                if crate::db::l2tp_v2_rows(conn)?.iter().filter(|r| r.wireguard_tunnel_id.is_some()).any(|r| [&r.endpoint_peer1, &r.endpoint_peer2].iter().any(|s| s.parse::<std::net::IpAddr>().ok().is_some_and(|ip| Some(ip) == a || Some(ip) == b))) {
-                    return Ok(Err("WireGuard L2TP address already in use".into()));
-                }
-                for row in crate::db::all_l2tp_rows(conn)?.iter().filter(|row| row.security_mode == "wireguard") {
-                    for (ip, node) in [(a, *node_id_peer1), (b, *node_id_peer2)] {
-                        for (other, owner) in [(&row.endpoint_peer1, row.node_id_peer1), (&row.endpoint_peer2, row.node_id_peer2)] {
-                            if other.parse::<std::net::IpAddr>().ok() == ip && (owner != node || row.wireguard_tunnel_id != Some(*id)) {
-                                return Ok(Err("WireGuard L2TP address belongs to another node or tunnel".into()));
+                if !crate::tunnel::supports_underlay(conn, *id, (*node_id_peer1, *node_id_peer2), "wireguard")? { return Ok(Err("WireGuard tunnel must connect the same nodes".into())); }
+                let managed = crate::mesh_l2tp::matches_managed_pair(conn, *id, *node_id_peer1, [a.unwrap(), b.unwrap()])?;
+                if !managed {
+                    if [a.unwrap(), b.unwrap()].iter().any(|ip| matches!(ip, std::net::IpAddr::V4(v) if v.is_link_local())) {
+                        return Ok(Err("link-local L2TPv3 endpoints require their managed WireGuard tunnel".into()));
+                    }
+                    if crate::db::l2tp_v2_rows(conn)?.iter().filter(|r| r.wireguard_tunnel_id.is_some()).any(|r| [&r.endpoint_peer1, &r.endpoint_peer2].iter().any(|s| s.parse::<std::net::IpAddr>().ok().is_some_and(|ip| Some(ip) == a || Some(ip) == b))) {
+                        return Ok(Err("WireGuard L2TP address already in use".into()));
+                    }
+                    for row in crate::db::all_l2tp_rows(conn)?.iter().filter(|row| row.security_mode == "wireguard") {
+                        for (ip, node) in [(a, *node_id_peer1), (b, *node_id_peer2)] {
+                            for (other, owner) in [(&row.endpoint_peer1, row.node_id_peer1), (&row.endpoint_peer2, row.node_id_peer2)] {
+                                if other.parse::<std::net::IpAddr>().ok() == ip && (owner != node || row.wireguard_tunnel_id != Some(*id)) {
+                                    return Ok(Err("WireGuard L2TP address belongs to another node or tunnel".into()));
+                                }
                             }
                         }
                     }
                 }
-                if !crate::tunnel::supports_underlay(conn, *id, (*node_id_peer1, *node_id_peer2), "wireguard")? { return Ok(Err("WireGuard tunnel must connect the same nodes".into())); }
             },
             _ => return Ok(Err("invalid L2TP security mode".into())),
         }
@@ -341,19 +422,8 @@ fn topology_mutation(
         }
     }
     if let Action::SetMeshFaketcp { id, faketcp: true } = &command.action {
-        let ids = tunnel_intents::table.filter(tunnel_intents::kind.eq("mesh")).filter(tunnel_intents::mesh_id.eq(id)).select(tunnel_intents::tunnel_id).load::<i32>(conn)?;
-        for tunnel in ids { if crate::refresh::load(conn, tunnel)?.mode == cat4igp_shared::control::RefreshMode::Proxy { return Ok(Err("userspace UDP proxy cannot refresh FakeTCP transport".into())); } }
-    }
-    if let Action::AddMembership { mesh_id, node_id } = &command.action {
-        let faketcp = mesh_groups::table.find(mesh_id).select(mesh_groups::auto_wireguard_faketcp).first::<bool>(conn)?;
-        if faketcp {
-            let members = crate::db::get_mesh_members(conn, *mesh_id)?;
-            for tunnel in crate::db::get_wireguard_answers(conn, *node_id)? {
-                let peer = if tunnel.node_id_peer1 == *node_id { tunnel.node_id_peer2 } else { tunnel.node_id_peer1 };
-                if members.iter().any(|m| m.id == peer) && crate::refresh::load(conn, tunnel.id)?.mode == cat4igp_shared::control::RefreshMode::Proxy {
-                    return Ok(Err("userspace UDP proxy cannot refresh FakeTCP transport".into()));
-                }
-            }
+        if mesh_uses_proxy(conn, *id, None)? {
+            return Ok(Err("userspace UDP proxy cannot refresh FakeTCP transport".into()));
         }
     }
     if let Action::SetMeshMtu { id, mtu } = &command.action {
@@ -364,6 +434,38 @@ fn topology_mutation(
             return Ok(Err("MTU requires Auto WireGuard".into()));
         }
     }
+    if let Action::SetMeshWireguardSharing { id, .. } = &command.action {
+        if !mesh_groups::table.find(id).select(mesh_groups::auto_wireguard).first::<bool>(conn)? {
+            return Ok(Err("WireGuard sharing requires Auto WireGuard".into()));
+        }
+    }
+    let edit = if let Action::UpdateMesh { id, name, mtu, dedicated_wireguard, fec, faketcp } = &command.action {
+        if name.as_deref().is_some_and(|name| !valid_name(name)) {
+            return Ok(Err("invalid mesh name".into()));
+        }
+        let mut mesh = mesh_groups::table.find(id).first::<crate::models::MeshGroup>(conn)?;
+        if (mtu.is_some() || dedicated_wireguard.is_some() || fec.is_some() || faketcp.is_some()) && !mesh.auto_wireguard {
+            return Ok(Err("WireGuard settings require Auto WireGuard".into()));
+        }
+        let target_mtu = mtu.unwrap_or(mesh.auto_wireguard_mtu);
+        if mtu.is_some() && !(1280..=9000).contains(&target_mtu) {
+            return Ok(Err("MTU must be between 1280 and 9000".into()));
+        }
+        let sharing = if let Some(dedicated) = dedicated_wireguard {
+            (crate::db::mesh_tunnel_sharing(conn, *id)? == *dedicated).then_some(!dedicated)
+        } else { None };
+        let mtu_changed = target_mtu != mesh.auto_wireguard_mtu;
+        if faketcp == &Some(true) && !mesh.auto_wireguard_faketcp && sharing.is_none()
+            && mesh_uses_proxy(conn, *id, mtu_changed.then_some(target_mtu))?
+        {
+            return Ok(Err("userspace UDP proxy cannot refresh FakeTCP transport".into()));
+        }
+        if let Some(name) = name { mesh.name.clone_from(name); }
+        mesh.auto_wireguard_mtu = target_mtu;
+        mesh.auto_wireguard_fec = fec.unwrap_or(mesh.auto_wireguard_fec);
+        mesh.auto_wireguard_faketcp = faketcp.unwrap_or(mesh.auto_wireguard_faketcp);
+        Some((mesh, sharing, mtu_changed || sharing.is_some()))
+    } else { None };
     // ponytail: untracked legacy writers retain ambiguous ownership; upgrade all writers before removing this guard.
     diesel::insert_into(tunnel_intents::table)
         .values(
@@ -399,6 +501,9 @@ fn topology_mutation(
         })
         .collect::<Result<Vec<_>, Error>>()?;
     match &command.action {
+        Action::CreateWireguardTunnel { node_id_peer1, node_id_peer2, mtu, ipv6, force_duplicate } => {
+            crate::db::create_manual_wireguard_at(conn, *node_id_peer1, *node_id_peer2, *mtu, *ipv6, *force_duplicate, command.applied_at)?;
+        }
         Action::SetTunnelRefreshMode { tunnel_id, mode } => {
             if let Err(error) = crate::refresh::set_mode(conn, *tunnel_id, *mode)? { return Ok(Err(error)); }
         }
@@ -428,6 +533,19 @@ fn topology_mutation(
             diesel::delete(application_kv::table.find(format!("l2tp_active/{id}"))).execute(conn)?;
             diesel::sql_query("DELETE FROM l2tpv3_tunnels WHERE id=?").bind::<Integer,_>(id).execute(conn)?;
         }
+        Action::UpdateMesh { .. } => {
+            let (mesh, sharing, move_links) = edit.as_ref().expect("validated mesh edit");
+            diesel::update(mesh_groups::table.find(mesh.id)).set((
+                mesh_groups::name.eq(&mesh.name),
+                mesh_groups::auto_wireguard_mtu.eq(mesh.auto_wireguard_mtu),
+                mesh_groups::auto_wireguard_fec.eq(mesh.auto_wireguard_fec),
+                mesh_groups::auto_wireguard_faketcp.eq(mesh.auto_wireguard_faketcp),
+            )).execute(conn)?;
+            if *move_links {
+                crate::db::move_mesh_wireguard(conn, mesh, *sharing, command.applied_at)?;
+                crate::mesh_l2tp::reconcile(conn, None)?;
+            }
+        }
         Action::SetMeshFec { id, fec } => {
             diesel::update(mesh_groups::table.find(id))
                 .set(mesh_groups::auto_wireguard_fec.eq(fec))
@@ -442,22 +560,12 @@ fn topology_mutation(
             diesel::update(mesh_groups::table.find(id))
                 .set(mesh_groups::auto_wireguard_mtu.eq(mtu))
                 .execute(conn)?;
-            // ponytail: shared tunnels use the latest explicit MTU; add per-owner arbitration if required.
-            diesel::update(
-                wireguard_tunnels::table
-                    .filter(wireguard_tunnels::id.eq_any(
-                        tunnel_intents::table
-                            .filter(tunnel_intents::kind.eq("mesh"))
-                            .filter(tunnel_intents::mesh_id.eq(id))
-                            .select(tunnel_intents::tunnel_id),
-                    ))
-                    .filter(wireguard_tunnels::mtu.ne(mtu)),
-            )
-            .set((
-                wireguard_tunnels::mtu.eq(mtu),
-                wireguard_tunnels::updated_at.eq(command.applied_at),
-            ))
-            .execute(conn)?;
+            let mesh = mesh_groups::table.find(id).first(conn)?;
+            crate::db::move_mesh_wireguard(conn, &mesh, None, command.applied_at)?;
+        }
+        Action::SetMeshWireguardSharing { id, dedicated_wireguard } => {
+            let mesh = mesh_groups::table.find(id).first(conn)?;
+            crate::db::move_mesh_wireguard(conn, &mesh, Some(!dedicated_wireguard), command.applied_at)?;
         }
         Action::AddMembership { mesh_id, node_id }
         | Action::RemoveMembership { mesh_id, node_id } => {
@@ -490,6 +598,7 @@ fn topology_mutation(
             }
         }
         Action::DeleteMesh { id } => {
+            crate::db::set_mesh_tunnel_sharing(conn, *id, true)?;
             invalidate_invites(
                 conn,
                 invites::override_join_mesh.eq(*id),
@@ -540,6 +649,9 @@ fn topology_mutation(
             diesel::delete(node_control_identities::table.find(id)).execute(conn)?;
             diesel::delete(nodes::table.find(id)).execute(conn)?;
         }
+        Action::DeleteWireguardTunnel { tunnel_id } => {
+            diesel::delete(tunnel_intents::table.filter(tunnel_intents::tunnel_id.eq(tunnel_id))).execute(conn)?;
+        }
         Action::RemoveTunnelIntent { tunnel_id, kind } => {
             diesel::delete(
                 tunnel_intents::table
@@ -552,6 +664,15 @@ fn topology_mutation(
             .execute(conn)?;
         }
         _ => return Err("not a topology mutation".into()),
+    }
+    match &command.action {
+        Action::RemoveMembership { node_id, .. } => {
+            crate::mesh_l2tp::reconcile(conn, Some(*node_id))?;
+        }
+        Action::DeleteMesh { .. } | Action::SetMeshMtu { .. } | Action::SetMeshWireguardSharing { .. } => {
+            crate::mesh_l2tp::reconcile(conn, None)?;
+        }
+        _ => {}
     }
     // No foreign-key cascade assumptions. Unknown ownership is preserved, never guessed away.
     diesel::delete(wireguard_tunnels::table.filter(not(exists(
@@ -611,10 +732,18 @@ pub(crate) fn read(
                     let features = crate::db::feature_support(conn, id)?;
                     Ok(serde_json::json!({"id":id,"name":name,"created_at":created_at,"last_seen":last_seen,"features":features}))
                 }).collect::<Result<Vec<_>, Error>>()?;
+            let policies = crate::mesh_l2tp::policies(conn)?;
             let meshes = mesh_groups::table.select((mesh_groups::id, mesh_groups::name,
                 mesh_groups::auto_wireguard, mesh_groups::auto_wireguard_mtu, mesh_groups::auto_wireguard_fec, mesh_groups::auto_wireguard_faketcp, mesh_groups::wireguard_family))
                 .load::<(i32, String, bool, i32, bool, bool, String)>(conn)?.into_iter()
-                .map(|(id, name, auto_wireguard, mtu, fec, faketcp, wireguard_family)| serde_json::json!({"id":id,"name":name,"auto_wireguard":auto_wireguard,"mtu":mtu,"fec":fec,"faketcp":faketcp,"wireguard_family":wireguard_family})).collect::<Vec<_>>();
+                .map(|(id, name, auto_wireguard, mtu, fec, faketcp, wireguard_family)| {
+                    let [v2, v3] = policies.get(&id).copied().unwrap_or_default();
+                    let mut row = serde_json::json!({"id":id,"name":name,"auto_wireguard":auto_wireguard,"mtu":mtu,"fec":fec,"faketcp":faketcp,"wireguard_family":wireguard_family,"auto_l2tp_v2":v2.is_some(),"auto_l2tp_v3":v3.is_some()});
+                    if let Some(mtu) = v2.flatten() { row["auto_l2tp_v2_mtu"] = mtu.into(); }
+                    if let Some(mtu) = v3.flatten() { row["auto_l2tp_v3_mtu"] = mtu.into(); }
+                    if !crate::db::mesh_tunnel_sharing(conn, id)? { row["dedicated_wireguard"] = true.into(); }
+                    Ok(row)
+                }).collect::<Result<Vec<_>, Error>>()?;
             let memberships = mesh_group_memberships::table
                 .select((mesh_group_memberships::mesh_group_id, mesh_group_memberships::node_id))
                 .load::<(i32, i32)>(conn)?.into_iter()
@@ -630,6 +759,9 @@ pub(crate) fn read(
                 let mesh_id = (kind == "mesh").then_some(mesh_id);
                 intents.entry(tunnel_id).or_default().push(serde_json::json!({"kind":kind,"mesh_id":mesh_id}));
             }
+            let mut live = application_kv::table.filter(application_kv::key.like("wireguard_stats/%"))
+                .select((application_kv::key, application_kv::value)).load::<(String, String)>(conn)?
+                .into_iter().collect::<BTreeMap<_, _>>();
             let tunnels = wireguard_tunnels::table.select((wireguard_tunnels::id,
                 wireguard_tunnels::node_id_peer1, wireguard_tunnels::node_id_peer2,
                 wireguard_tunnels::endpoint_peer1, wireguard_tunnels::endpoint_peer2,
@@ -637,9 +769,19 @@ pub(crate) fn read(
                 .load::<(i32, i32, i32, Option<String>, Option<String>, bool, i32)>(conn)?.into_iter()
                 .map(|(id, node_id_peer1, node_id_peer2, endpoint_peer1, endpoint_peer2, ipv6, mtu)| {
                     let refresh_mode = crate::refresh::load(conn, id)?.mode;
-                    Ok(serde_json::json!({"id":id,"node_id_peer1":node_id_peer1,"node_id_peer2":node_id_peer2,
+                    let mut row = serde_json::json!({"id":id,"node_id_peer1":node_id_peer1,"node_id_peer2":node_id_peer2,
                         "endpoint_peer1":endpoint_peer1,"endpoint_peer2":endpoint_peer2,"ipv6":ipv6,"mtu":mtu,
-                        "refresh_mode":refresh_mode,"intents":intents.remove(&id).unwrap_or_default()}))
+                        "refresh_mode":refresh_mode,"intents":intents.remove(&id).unwrap_or_default()});
+                    if let Some([a,b]) = crate::wireguard_ipv4::load(conn, id)? {
+                        row["address_peer1"] = serde_json::json!(a);
+                        row["address_peer2"] = serde_json::json!(b);
+                    }
+                    for (field, node) in [("live_peer1", node_id_peer1), ("live_peer2", node_id_peer2)] {
+                        if let Some(report) = live.remove(&format!("wireguard_stats/{id}/{node}")) {
+                            row[field] = serde_json::from_str(&report)?;
+                        }
+                    }
+                    Ok(row)
                 }).collect::<Result<Vec<_>, Error>>()?;
             Ok(serde_json::json!({"server_features":cat4igp_shared::control::FeatureSupport::server(),"nodes":nodes,"meshes":meshes,"memberships":memberships,"invites":invites,"tunnels":tunnels,"l2tp_tunnels":crate::db::l2tp_rows(conn)?,"l2tp_v2_tunnels":crate::db::l2tp_v2_rows(conn)?}))
         }
@@ -713,9 +855,6 @@ pub(crate) fn apply(
         if let Some(previous) = serving_receipt(conn, &command.request_id, &fingerprint)? {
             return Ok(previous);
         }
-        let valid_name = |name: &str| {
-            !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
-        };
         let result = match &command.action {
             Action::Bootstrap {
                 username,
@@ -782,11 +921,20 @@ pub(crate) fn apply(
                 fec,
                 faketcp,
                 wireguard_family,
+                auto_l2tp_v2,
+                auto_l2tp_v3,
+                auto_l2tp_v2_mtu,
+                auto_l2tp_v3_mtu,
+                dedicated_wireguard,
             } => {
                 let family = wireguard_family.as_deref().unwrap_or("both");
                 if !valid_name(name) || (!(1280..=9000).contains(mtu) && (*auto_wireguard || *mtu != 0))
                     || (!*auto_wireguard && (*fec || *faketcp || wireguard_family.is_some()))
                     || !matches!(family, "ipv4" | "ipv6" | "both")
+                    || (!*auto_wireguard && (*auto_l2tp_v2 || *auto_l2tp_v3))
+                    || (!*auto_wireguard && *dedicated_wireguard)
+                    || auto_l2tp_v2_mtu.is_some_and(|mtu| !*auto_l2tp_v2 || !(1280..=65000).contains(&mtu))
+                    || auto_l2tp_v3_mtu.is_some_and(|mtu| !*auto_l2tp_v3 || !(576..=65477).contains(&mtu))
                 {
                     Err("invalid mesh name, MTU, or WireGuard family".into())
                 } else {
@@ -807,6 +955,10 @@ pub(crate) fn apply(
                             mesh_groups::created_at.eq(command.applied_at),
                         ))
                         .execute(conn)?;
+                    crate::mesh_l2tp::set_policy(conn, id, [*auto_l2tp_v2, *auto_l2tp_v3], [*auto_l2tp_v2_mtu, *auto_l2tp_v3_mtu])?;
+                    if *dedicated_wireguard {
+                        crate::db::set_mesh_tunnel_sharing(conn, id, false)?;
+                    }
                     Ok(Some(
                         serde_json::json!({"committed":true,"mesh_id":id}).to_string(),
                     ))
@@ -1521,7 +1673,7 @@ mod tests {
         );
         assert_eq!(
             inventory["meshes"],
-            serde_json::json!([{"id":1,"name":"mesh","auto_wireguard":true,"mtu":1420,"fec":false,"faketcp":false,"wireguard_family":"both"}])
+            serde_json::json!([{"id":1,"name":"mesh","auto_wireguard":true,"mtu":1420,"fec":false,"faketcp":false,"wireguard_family":"both","auto_l2tp_v2":false,"auto_l2tp_v3":false}])
         );
         assert_eq!(
             inventory["memberships"],
@@ -1963,6 +2115,10 @@ mod tests {
                 fec: false,
                 faketcp: false,
                 wireguard_family: None,
+                auto_l2tp_v2: false,
+                auto_l2tp_v3: false,
+                auto_l2tp_v2_mtu: None, auto_l2tp_v3_mtu: None,
+                dedicated_wireguard: false,
             },
         };
         let first = apply(&mut conn, &command).unwrap();

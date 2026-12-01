@@ -23,12 +23,14 @@ pub struct FeatureSupport {
     pub refresh_proxy: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub refresh_dual_link: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wireguard_stats: bool,
 }
 
 impl FeatureSupport {
     /// Features understood by the controller, independently of client backends.
     pub fn server() -> Self {
-        Self { wireguard: true, l2tp_v2: true, l2tp_v3: true, faketcp: true, fec: true, refresh_proxy: true, refresh_dual_link: true }
+        Self { wireguard: true, l2tp_v2: true, l2tp_v3: true, faketcp: true, fec: true, refresh_proxy: true, refresh_dual_link: true, wireguard_stats: true }
     }
 
     pub fn supports(&self, required: Self) -> bool {
@@ -422,6 +424,8 @@ pub struct WireguardTunnelInfo {
     pub public_key: String,
     pub preferred_port: u16,
     pub remote_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_address: Option<std::net::Ipv4Addr>,
     pub local_answered: WireguardAnswered,
     pub remote_response: WireguardAnswered,
     pub mtu: i32,
@@ -619,11 +623,24 @@ pub fn open_tunnel_answer(
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WireguardStats {
+    pub tunnel_id: i32,
+    pub peer_endpoint: Option<std::net::SocketAddr>,
+    pub local_bridge: bool,
+    pub last_handshake_ms: Option<i64>,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+pub const WIREGUARD_STATS_BATCH: usize = 128;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum ControlRequest {
     Enroll(EnrollmentRequest),
     Features(FeatureSupport),
     Snapshot,
     TunnelAnswerEnvelope(EncryptedEnvelope),
+    WireguardStats(Vec<WireguardStats>),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

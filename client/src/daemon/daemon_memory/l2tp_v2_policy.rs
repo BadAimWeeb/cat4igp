@@ -81,12 +81,17 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    #[cfg(test)]
     pub(crate) async fn setup(interface: &str, local: Ipv4Addr, remote: Ipv4Addr, id: i32) -> Result<Self, (String, Option<Self>)> {
-        let mut retained = None;
-        Self::setup_inner(interface, local, remote, id, &mut retained).await.map_err(|e| (e, retained))
+        Self::setup_underlay(interface, local, remote, id, false).await
     }
 
-    async fn setup_inner(interface: &str, local: Ipv4Addr, remote: Ipv4Addr, id: i32, retained: &mut Option<Self>) -> Result<Self, String> {
+    pub(super) async fn setup_underlay(interface: &str, local: Ipv4Addr, remote: Ipv4Addr, id: i32, managed: bool) -> Result<Self, (String, Option<Self>)> {
+        let mut retained = None;
+        Self::setup_inner(interface, local, remote, id, managed, &mut retained).await.map_err(|e| (e, retained))
+    }
+
+    async fn setup_inner(interface: &str, local: Ipv4Addr, remote: Ipv4Addr, id: i32, managed: bool, retained: &mut Option<Self>) -> Result<Self, String> {
         let id = u32::try_from(id).map_err(|_| "invalid L2TPv2 tunnel id")?;
         let table = TABLE_BASE.checked_add(id).ok_or("invalid L2TPv2 tunnel id")?;
         if local == remote || local.is_unspecified() || remote.is_unspecified() || local.is_multicast() || remote.is_multicast() || local.is_broadcast() || remote.is_broadcast() {
@@ -97,11 +102,18 @@ impl Policy {
         let index = handle.link().get().match_name(interface.to_owned()).execute().try_next().await
             .map_err(|e| e.to_string())?.ok_or("WireGuard interface missing")?.header.index;
         let mut addresses = handle.address().get().execute();
+        let mut managed_present = false;
         while let Some(address) = addresses.try_next().await.map_err(|e| e.to_string())? {
             if address.attributes.iter().any(|a| matches!(a, AddressAttribute::Address(ip) | AddressAttribute::Local(ip) if *ip == IpAddr::V4(local) || *ip == IpAddr::V4(remote))) {
+                if managed && address.header.index == index && super::wireguard::managed_ipv4(&address) == Some(local) {
+                    managed_present = true;
+                    continue;
+                }
                 return Err(format!("L2TPv2 underlay address already assigned: {local} or {remote}"));
             }
         }
+        if managed && !managed_present { return Err(format!("managed WireGuard address {local}/31 is missing")); }
+        let mut policy = Self { source: local, table, index, remote, rule_installed: false, host_installed: false, reject_installed: false };
         if !routes(&handle, table).await?.is_empty() { return Err(format!("routing table {table} already in use")); }
         for rule in rules(&handle).await? {
             let p = priority(&rule);
@@ -109,11 +121,16 @@ impl Policy {
             let local_rule = p == 0 && table_of_rule(&rule) == 255 && rule.header.action == RuleAction::ToTable
                 && rule.header.src_len == 0 && rule.header.dst_len == 0 && rule.header.tos == 0 && rule.header.flags.is_empty()
                 && rule.attributes.iter().all(|a| matches!(a, RuleAttribute::Table(_) | RuleAttribute::Priority(_) | RuleAttribute::Protocol(_) | RuleAttribute::SuppressPrefixLen(u32::MAX)));
-            if table_of_rule(&rule) == table || (p <= PRIORITY && !local_rule && !other_owned_rule(&rule, local)) {
+            let other_table = table_of_rule(&rule);
+            let same_managed_pair = if managed && other_table >= TABLE_BASE && other_table != table && owned_rule(&rule, local, other_table) {
+                let existing = routes(&handle, other_table).await?;
+                existing.len() == 2 && existing.iter().any(|route| policy.is_host_route(route))
+                    && existing.iter().any(Self::is_reject_route)
+            } else { false };
+            if other_table == table || (p <= PRIORITY && !local_rule && !other_owned_rule(&rule, local) && !same_managed_pair) {
                 return Err(format!("conflicting IPv4 policy rule at priority {p}: {rule:?}"));
             }
         }
-        let mut policy = Self { source: local, table, index, remote, rule_installed: false, host_installed: false, reject_installed: false };
         let result: Result<(), String> = async {
             handle.route().add(policy.reject_route()).execute().await.map_err(|e| e.to_string())?;
             policy.reject_installed = true;
@@ -146,6 +163,17 @@ impl Policy {
             .destination_prefix(self.remote, 32).output_interface(self.index).build()
     }
 
+    fn is_host_route(&self, route: &RouteMessage) -> bool {
+        route.header.protocol == PROTOCOL && route.header.destination_prefix_length == 32 && route.header.kind == RouteType::Unicast
+            && route.attributes.iter().any(|a| matches!(a, RouteAttribute::Destination(ip) if *ip == self.remote.into()))
+            && route.attributes.iter().any(|a| matches!(a, RouteAttribute::Oif(i) if *i == self.index))
+            && !route.attributes.iter().any(|a| matches!(a, RouteAttribute::Gateway(_) | RouteAttribute::Via(_) | RouteAttribute::MultiPath(_)))
+    }
+
+    fn is_reject_route(route: &RouteMessage) -> bool {
+        route.header.protocol == PROTOCOL && route.header.destination_prefix_length == 0 && route.header.kind == RouteType::Unreachable
+    }
+
     pub(crate) async fn destroy(&mut self) -> Result<(), String> {
         let (connection, handle, _) = new_connection().map_err(|e| e.to_string())?;
         let _task = ConnectionTask(tokio::spawn(connection));
@@ -163,12 +191,9 @@ impl Policy {
         }
         let current = routes(handle, self.table).await?;
         for route in current {
-            let is_host = route.header.destination_prefix_length == 32 && route.header.kind == RouteType::Unicast
-                && route.attributes.iter().any(|a| matches!(a, RouteAttribute::Destination(ip) if *ip == self.remote.into()))
-                && route.attributes.iter().any(|a| matches!(a, RouteAttribute::Oif(i) if *i == self.index))
-                && !route.attributes.iter().any(|a| matches!(a, RouteAttribute::Gateway(_) | RouteAttribute::Via(_) | RouteAttribute::MultiPath(_)));
-            let is_reject = route.header.destination_prefix_length == 0 && route.header.kind == RouteType::Unreachable;
-            if route.header.protocol != PROTOCOL || !(is_host && self.host_installed || is_reject && self.reject_installed) {
+            let is_host = self.is_host_route(&route);
+            let is_reject = Self::is_reject_route(&route);
+            if !(is_host && self.host_installed || is_reject && self.reject_installed) {
                 return Err(format!("routing table {} contains a foreign route; refusing cleanup", self.table));
             }
             handle.route().del(route).execute().await.map_err(|e| e.to_string())?;
@@ -215,5 +240,25 @@ mod tests {
         let route = ip(&["route", "get", "198.18.0.2", "from", "198.18.0.1"]);
         assert!(!route.status.success(), "missing WireGuard route must not fall through");
         policy.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated Linux network namespace and CAP_NET_ADMIN"]
+    async fn managed_pair_policies_can_be_removed_independently() {
+        fn ip(args: &[&str]) -> std::process::Output { std::process::Command::new("ip").args(args).output().unwrap() }
+        assert!(ip(&["link", "add", "wgmanaged", "type", "wireguard"]).status.success());
+        assert!(ip(&["link", "set", "wgmanaged", "up"]).status.success());
+        assert!(ip(&["addr", "add", "169.254.23.42/31", "dev", "wgmanaged", "proto", "252"]).status.success());
+        let local = Ipv4Addr::new(169, 254, 23, 42);
+        let remote = Ipv4Addr::new(169, 254, 23, 43);
+        let mut first = Policy::setup_underlay("wgmanaged", local, remote, 101, true).await.map_err(|(e, _)| e).unwrap();
+        let mut second = Policy::setup_underlay("wgmanaged", local, remote, 102, true).await.map_err(|(e, _)| e).unwrap();
+        first.destroy().await.unwrap();
+        let route = ip(&["route", "get", "169.254.23.43", "from", "169.254.23.42"]);
+        assert!(route.status.success() && String::from_utf8_lossy(&route.stdout).contains("dev wgmanaged"));
+        second.destroy().await.unwrap();
+        let address = ip(&["-4", "addr", "show", "dev", "wgmanaged"]);
+        assert!(String::from_utf8_lossy(&address.stdout).contains("169.254.23.42/31"));
+        assert!(ip(&["link", "del", "wgmanaged"]).status.success());
     }
 }

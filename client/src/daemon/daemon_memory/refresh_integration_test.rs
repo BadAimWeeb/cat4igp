@@ -17,6 +17,7 @@ fn info(peer_id: i32, peer: &Key, endpoint: &str) -> WireguardTunnelInfo {
     WireguardTunnelInfo {
         tunnel_id: ID, peer_node_id: peer_id, public_key: peer.get_public().to_base64(),
         preferred_port: 51820, remote_endpoint: Some(endpoint.into()),
+        local_address: None,
         local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered,
         mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false,
         created_at: 0, updated_at: 0, refresh_mode: RefreshMode::DualLink, refresh: Default::default(),
@@ -92,7 +93,14 @@ async fn kernel_dual_link_refresh() {
     } else {
         (&keys[0], &keys[1], &keys[2], &keys[3], 2, "192.0.2.2:51820", "192.0.2.2:51821")
     };
-    let info = info(peer_id, old_peer, endpoint);
+    let mut info = info(peer_id, old_peer, endpoint);
+    let local_ip: std::net::Ipv4Addr = if child_side { "169.254.42.3" } else { "169.254.42.2" }.parse().unwrap();
+    info.local_address = Some(local_ip);
+    let owned = |interface: &str| {
+        let output = std::process::Command::new("ip").args(["-4", "-o", "address", "show", "dev", interface]).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).split_whitespace().any(|word| word == format!("{local_ip}/31"))
+    };
     let old_name = name(&info, false);
     let new_name = name(&info, true);
     let old_bits = base32::decode(base32::Alphabet::Crockford, &old_name[3..]).unwrap();
@@ -144,6 +152,7 @@ async fn kernel_dual_link_refresh() {
         ip(&["-6", "route", "add", &format!("{address}/128"), "dev", local, "proto", "253"]);
     }
     assert!(exists(&old_name) && exists(&new_name));
+    assert!(owned(&old_name) && !owned(&new_name));
     assert!(memory.active_matches(ID, &old.get_public().to_base64()).await.unwrap());
 
     if child_side {
@@ -192,6 +201,7 @@ async fn kernel_dual_link_refresh() {
     assert!(memory.refresh_is_switched(ID).await);
     assert!(memory.active_matches(ID, &new.get_public().to_base64()).await.unwrap());
     assert!(exists(&old_name) && exists(&new_name));
+    assert!(!owned(&old_name) && owned(&new_name));
     memory.finish_refresh(ID).await.unwrap();
     assert!(!memory.refresh_is_switched(ID).await);
     assert!(!exists(&old_name) && exists(&new_name));
@@ -202,6 +212,8 @@ async fn kernel_dual_link_refresh() {
         let (_, input, output) = child.as_mut().unwrap();
         receive(output, "REFRESH_SWITCHED").await;
         ping(&new_name, &name(&info_for_remote(old, "192.0.2.1:51820"), true)).await;
+        ip(&["-4", "route", "get", "169.254.42.3", "oif", &new_name]);
+        assert!(std::process::Command::new("ping").args(["-4", "-c", "1", "-W", "2", "169.254.42.3"]).status().unwrap().success());
         signal(input, "CLEANUP").await;
     }
     memory.reconcile_wireguard_tunnels(&snapshot(None), &new.to_base64()).await.unwrap();

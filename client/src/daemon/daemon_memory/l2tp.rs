@@ -1,4 +1,5 @@
 use super::DaemonMemory;
+use super::wireguard::matches_managed_pair;
 use crate::tunnel::{l2tp::L2tpTunnel, shared::Tunnel};
 use cat4igp_shared::control::{L2tpTunnelInfo, TopologySnapshot};
 use std::{collections::HashSet, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, num::NonZeroU32};
@@ -92,6 +93,17 @@ pub(super) async fn delete_host_address(interface: &str, ip: IpAddr) -> Result<(
     Ok(())
 }
 
+async fn has_managed_address(interface: &str, local: IpAddr) -> Result<bool, String> {
+    let (connection, handle, _) = new_connection().map_err(|e| e.to_string())?;
+    let _task = ConnectionTask(tokio::spawn(connection));
+    let index = handle.link().get().match_name(interface.to_owned()).execute().try_next().await.map_err(|e| e.to_string())?.ok_or("WireGuard interface missing")?.header.index;
+    let mut addresses = handle.address().get().set_link_index_filter(index).execute();
+    while let Some(address) = addresses.try_next().await.map_err(|e| e.to_string())? {
+        if super::wireguard::managed_ipv4(&address).map(IpAddr::V4) == Some(local) { return Ok(true); }
+    }
+    Ok(false)
+}
+
 
 
 
@@ -99,7 +111,7 @@ pub(super) struct ActiveL2tp {
     info: L2tpTunnelInfo,
     tunnel: L2tpTunnel,
     underlay: Option<String>,
-    wg_flags: Option<(bool, bool)>,
+    wg_flags: Option<(bool, bool, bool, Option<Ipv4Addr>)>,
     owned_route: bool,
     owned_address: bool,
     cleanup_pending: bool,
@@ -143,7 +155,7 @@ impl DaemonMemory {
                 !snapshot.tunnels.iter().any(|t| t.tunnel_id == wg && t.peer_node_id == existing.info.peer_node_id
                     && matches!(t.local_answered, cat4igp_shared::custom_type::WireguardAnswered::Answered)
                     && matches!(t.remote_response, cat4igp_shared::custom_type::WireguardAnswered::Answered)
-                    && existing.wg_flags == Some((t.endpoint_ipv6, t.fec)))
+                    && existing.wg_flags == Some((t.endpoint_ipv6, t.fec, t.faketcp, t.local_address)))
             });
             let outer_conflict = existing.underlay.is_some() && existing.info.remote_endpoint.parse::<IpAddr>().ok().is_some_and(|ip| snapshot.tunnels.iter().filter_map(|t| t.remote_endpoint.as_deref()).filter_map(|s| s.parse::<SocketAddr>().ok()).any(|endpoint| endpoint.ip() == ip));
             (!desired.contains(id) || new != Some(&existing.info) || dependency_changed || outer_conflict || existing.cleanup_pending).then_some(*id)
@@ -200,19 +212,18 @@ impl DaemonMemory {
             if local_ip.is_ipv4() != remote_ip.is_ipv4() || info.local_port == 0 || info.remote_port == 0 {
                 return Err("invalid L2TP endpoint pair".into());
             }
-            let underlay = match (info.security_mode.as_str(), info.wireguard_tunnel_id) {
-                ("pure", None) => None,
+            let (underlay, managed, wg_flags) = match (info.security_mode.as_str(), info.wireguard_tunnel_id) {
+                ("pure", None) => (None, false, None),
                 ("wireguard", Some(id)) => {
                     if snapshot.tunnels.iter().filter_map(|t| t.remote_endpoint.as_deref()).filter_map(|s| s.parse::<SocketAddr>().ok()).any(|endpoint| endpoint.ip() == remote_ip) {
                         return Err("L2TP remote address conflicts with a WireGuard outer endpoint".into());
                     }
-                    if !snapshot.tunnels.iter().any(|t| t.tunnel_id == id && t.peer_node_id == info.peer_node_id && matches!(t.local_answered, cat4igp_shared::custom_type::WireguardAnswered::Answered) && matches!(t.remote_response, cat4igp_shared::custom_type::WireguardAnswered::Answered)) {
-                        return Err(format!("L2TP {} requires a ready WireGuard tunnel {id}", info.tunnel_id));
-                    }
+                    let desired = snapshot.tunnels.iter().find(|t| t.tunnel_id == id && t.peer_node_id == info.peer_node_id && matches!(t.local_answered, cat4igp_shared::custom_type::WireguardAnswered::Answered) && matches!(t.remote_response, cat4igp_shared::custom_type::WireguardAnswered::Answered))
+                        .ok_or_else(|| format!("L2TP {} requires a ready WireGuard tunnel {id}", info.tunnel_id))?;
                     let wg = self.wireguard.lock().await;
                     let dependency = wg.get(&id).ok_or_else(|| format!("L2TP {} requires active WireGuard {id}", info.tunnel_id))?;
                     if dependency.get_peer_node_id() != info.peer_node_id { return Err("L2TP WireGuard peer mismatch".into()); }
-                    Some(dependency.get_os_tun().get_interface_name().to_owned())
+                    (Some(dependency.get_os_tun().get_interface_name().to_owned()), matches_managed_pair(desired.local_address, local_ip, remote_ip), Some((desired.endpoint_ipv6, desired.fec, desired.faketcp, desired.local_address)))
                 }
                 _ => return Err("invalid L2TP security mode or dependency".into()),
             };
@@ -232,12 +243,19 @@ impl DaemonMemory {
             let mut owned_route = false;
             if let Some(interface) = &underlay {
                 reject_address_conflict(interface, local_ip).await?;
-                let addresses = crate::interface::get_addr(interface.clone()).await.map_err(|e| e.to_string())?;
-                if !addresses.iter().any(|a| a.addr() == local_ip) {
-                    add_host_address(interface, local_ip).await?;
-                    owned_address = true;
-                } else if !active.values().any(|t| t.owned_address && t.underlay.as_ref() == Some(interface) && t.info.local_endpoint.parse::<IpAddr>().ok() == Some(local_ip)) {
-                    return Err(format!("L2TP local address {local_ip} already exists without in-memory ownership"));
+                if managed {
+                    if !has_managed_address(interface, local_ip).await? {
+                        return Err(format!("managed WireGuard address {local_ip}/31 is missing"));
+                    }
+                } else {
+                    let addresses = crate::interface::get_addr(interface.clone()).await.map_err(|e| e.to_string())?;
+                    let prefix = if local_ip.is_ipv4() { 32 } else { 128 };
+                    if !addresses.iter().any(|a| a.addr() == local_ip) {
+                        add_host_address(interface, local_ip).await?;
+                        owned_address = true;
+                    } else if !addresses.iter().any(|a| a.addr() == local_ip && a.prefix_len() == prefix) || !active.values().any(|t| t.owned_address && t.underlay.as_ref() == Some(interface) && t.info.local_endpoint.parse::<IpAddr>().ok() == Some(local_ip)) {
+                        return Err(format!("L2TP local address {local_ip} already exists without in-memory ownership"));
+                    }
                 }
                 match add_host_route(interface, remote_ip).await.and_then(|owned| {
                     if !owned && !active.values().any(|t| t.owned_route && t.underlay.as_ref() == Some(interface) && t.info.remote_endpoint.parse::<IpAddr>().ok() == Some(remote_ip)) {
@@ -248,7 +266,6 @@ impl DaemonMemory {
                     Err(e) => {
                         if owned_address {
                             if let Err(rollback) = delete_host_address(interface, local_ip).await {
-                                let wg_flags = info.wireguard_tunnel_id.and_then(|id| snapshot.tunnels.iter().find(|t| t.tunnel_id == id)).map(|t| (t.endpoint_ipv6, t.fec));
                                 active.insert(info.tunnel_id, ActiveL2tp { info: info.clone(), tunnel, underlay: underlay.clone(), wg_flags, owned_route: false, owned_address: true, cleanup_pending: true });
                                 return Err(format!("{e}; address rollback: {rollback}"));
                             }
@@ -264,12 +281,10 @@ impl DaemonMemory {
                     if owned_address { match delete_host_address(interface, local_ip).await { Ok(()) => owned_address = false, Err(err) => rollback_error = Some(err) } }
                 }
                 if owned_route || owned_address {
-                    let wg_flags = info.wireguard_tunnel_id.and_then(|id| snapshot.tunnels.iter().find(|t| t.tunnel_id == id)).map(|t| (t.endpoint_ipv6, t.fec));
                     active.insert(info.tunnel_id, ActiveL2tp { info: info.clone(), tunnel, underlay, wg_flags, owned_route, owned_address, cleanup_pending: true });
                 }
                 return Err(format!("failed to set up L2TP {}: {e}; rollback: {:?}", info.tunnel_id, rollback_error));
             }
-            let wg_flags = info.wireguard_tunnel_id.and_then(|id| snapshot.tunnels.iter().find(|t| t.tunnel_id == id)).map(|t| (t.endpoint_ipv6, t.fec));
             active.insert(info.tunnel_id, ActiveL2tp { info: info.clone(), tunnel, underlay, wg_flags, owned_route, owned_address, cleanup_pending: false });
             Ok(())
             }.await;

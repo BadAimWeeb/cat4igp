@@ -26,6 +26,21 @@ pub struct WireGuardTunnel {
 }
 
 impl WireGuardTunnel {
+    pub(crate) fn live_stats(&self, tunnel_id: i32) -> Option<cat4igp_shared::control::WireguardStats> {
+        let key = wireguard_control::Key::from_base64(&self.peer_public_key).ok()?;
+        let device = Device::get(&self.interface.parse().ok()?, if self.force_userspace { Backend::Userspace } else { BACKEND }).ok()?;
+        let peer = device.peers.iter().find(|p| p.config.public_key == key)?;
+        Some(cat4igp_shared::control::WireguardStats {
+            tunnel_id,
+            peer_endpoint: peer.config.endpoint,
+            local_bridge: self.local_bridge,
+            last_handshake_ms: peer.stats.last_handshake_time.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|age| i64::try_from(age.as_millis()).ok()),
+            rx_bytes: peer.stats.rx_bytes,
+            tx_bytes: peer.stats.tx_bytes,
+        })
+    }
+
     pub fn new(
         interface: String,
         local_private_key: String,

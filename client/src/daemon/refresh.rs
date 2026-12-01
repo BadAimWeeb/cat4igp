@@ -225,6 +225,12 @@ impl Daemon {
             if record.rejected_candidate && record.candidate.as_ref().is_some_and(|candidate| candidate.generation == tunnel.refresh.active_generation) {
                 return Err(format!("rejected refresh candidate for tunnel {} is active on controller", tunnel.tunnel_id));
             }
+            // A crash can leave the /31 on a candidate although the persisted
+            // active link is still the previous slot. Clear only that verified slot.
+            if let Some(candidate) = record.candidate.as_ref().filter(|c| tunnel.local_address.is_some() && c.slot != tunnel.refresh.active_slot) {
+                let flags = candidate.flags.ok_or("candidate WireGuard naming flags missing; refusing unverified address cleanup")?;
+                self.memory.clear_untracked_refresh_address(&flags.apply(tunnel), candidate.slot == 1, &candidate.offer.public_key).await?;
+            }
             if record.active.as_ref().is_some_and(|active| active.generation != tunnel.refresh.active_generation)
                 && !record.candidate.as_ref().is_some_and(|candidate| tunnel.refresh.pending.is_none() && candidate.generation == tunnel.refresh.active_generation) {
                 if let Some(previous) = record.previous.as_ref().filter(|previous| previous.generation == tunnel.refresh.active_generation && previous.slot == tunnel.refresh.active_slot) {
@@ -255,11 +261,11 @@ impl Daemon {
                     self.memory.switch_refresh(tunnel.tunnel_id, snapshot).await?;
                 }
                 if may_cleanup_retired(tunnel.refresh.pending.is_some(), store.records[&tunnel.tunnel_id].candidate.is_some()) { self.memory.finish_refresh(tunnel.tunnel_id).await?; }
-                self.memory.restore_active_wireguard(tunnel, &active.private_key, active.port, active.slot == 1).await?;
                 if may_cleanup_retired(tunnel.refresh.pending.is_some(), store.records[&tunnel.tunnel_id].candidate.is_some()) {
                     let flags = active.previous_flags.ok_or("retired WireGuard naming flags missing; refusing unverified cleanup")?;
                     self.memory.cleanup_inactive_slot(&flags.apply(tunnel), active.slot == 0, &active.previous_public_key).await?;
                 }
+                self.memory.restore_active_wireguard(tunnel, &active.private_key, active.port, active.slot == 1).await?;
                 if tunnel.refresh.pending.is_none() { self.memory.preserve_runtime(tunnel.tunnel_id, false).await; }
             } else if tunnel.refresh.active_generation != 0 {
                 return Err(format!("missing active refresh key for tunnel {}", tunnel.tunnel_id));
@@ -569,6 +575,7 @@ mod tests {
             node_id: 7, revision: 1,
             tunnels: vec![WireguardTunnelInfo {
                 tunnel_id: 1, peer_node_id: 2, public_key: String::new(), preferred_port: 0, remote_endpoint: None,
+                local_address: None,
                 local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered,
                 mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0,
                 refresh_mode: Default::default(), refresh: cat4igp_shared::control::RefreshState {
@@ -606,6 +613,7 @@ mod tests {
         let daemon = Daemon::new(client.clone()).await.unwrap();
         let tunnel = WireguardTunnelInfo {
             tunnel_id: 1, peer_node_id: 2, public_key: String::new(), preferred_port: 0, remote_endpoint: None,
+            local_address: None,
             local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered,
             mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0,
             refresh_mode: Default::default(), refresh: Default::default(),
@@ -645,6 +653,7 @@ mod tests {
         let daemon = Daemon::new(client).await.unwrap();
         let tunnel = WireguardTunnelInfo {
             tunnel_id: 1, peer_node_id: 2, public_key: String::new(), preferred_port: 0, remote_endpoint: None,
+            local_address: None,
             local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered,
             mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0,
             refresh_mode: Default::default(), refresh: Default::default(),

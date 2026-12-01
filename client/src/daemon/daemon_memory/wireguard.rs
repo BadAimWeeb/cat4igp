@@ -1,7 +1,7 @@
 use base32::Alphabet::Crockford;
 use cat4igp_libfec as FEC;
 use cat4igp_shared::{control::{TopologySnapshot, WireguardTunnelInfo}, custom_type::WireguardAnswered};
-use std::{collections::HashSet, error::Error, net::SocketAddr, sync::Arc};
+use std::{collections::HashSet, error::Error, net::{Ipv4Addr, SocketAddr}, sync::Arc};
 
 use crate::daemon::daemon_memory::DaemonMemory;
 use crate::tunnel::shared::Tunnel as _;
@@ -30,11 +30,53 @@ fn fake_tcp_mtu_accounts_for_outer_headers_and_fec() {
     assert!(faketcp_mtu(1279, 1500, false, false).is_err());
 }
 
+// Distinct from protocol 253, which marks L2TP host addresses.
+#[cfg(target_os = "linux")]
+pub(super) const MANAGED_IPV4_PROTOCOL: rtnetlink::packet_route::address::AddressProtocol =
+    rtnetlink::packet_route::address::AddressProtocol::Other(252);
+
+#[cfg(target_os = "linux")]
+pub(super) fn managed_ipv4(message: &rtnetlink::packet_route::address::AddressMessage) -> Option<Ipv4Addr> {
+    use rtnetlink::packet_route::address::AddressAttribute;
+    if message.header.prefix_len != 31 || !message.attributes.contains(&AddressAttribute::Protocol(MANAGED_IPV4_PROTOCOL)) {
+        return None;
+    }
+    message.attributes.iter().find_map(|attr| match attr {
+        AddressAttribute::Local(std::net::IpAddr::V4(ip)) => Some(*ip),
+        _ => None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn matches_managed_pair(address: Option<Ipv4Addr>, local: std::net::IpAddr, remote: std::net::IpAddr) -> bool {
+    use std::net::IpAddr::V4;
+    address.is_some_and(|ip| local == V4(ip) && remote == V4(Ipv4Addr::from(u32::from(ip) ^ 1)))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn managed_ipv4_requires_the_tag_and_prefix() {
+    use rtnetlink::packet_route::address::{AddressAttribute, AddressMessage};
+    let local = Ipv4Addr::new(169, 254, 17, 3);
+    let remote = Ipv4Addr::new(169, 254, 17, 2);
+    let mut address = AddressMessage::default();
+    address.header.prefix_len = 31;
+    address.attributes.push(AddressAttribute::Local(local.into()));
+    assert_eq!(managed_ipv4(&address), None);
+    address.attributes.push(AddressAttribute::Protocol(MANAGED_IPV4_PROTOCOL));
+    assert_eq!(managed_ipv4(&address), Some(local));
+    assert!(matches_managed_pair(Some(local), local.into(), remote.into()));
+    assert!(!matches_managed_pair(Some(local), remote.into(), local.into()));
+    address.header.prefix_len = 32;
+    assert_eq!(managed_ipv4(&address), None);
+}
+
 pub struct WireguardTunnelC {
     tunnel_id: i32,
     peer_node_id: i32,
     ipv6: bool,
     os_tun: crate::tunnel::wireguard::WireGuardTunnel,
+    local_address: Option<Ipv4Addr>,
     mtu: i32,
     fec: Option<Arc<FEC::PeerEngine>>,
     proxy: Option<crate::network::udp_proxy::UdpProxy>,
@@ -57,6 +99,7 @@ impl WireguardTunnelC {
         Self {
             tunnel_id,
             peer_node_id,
+            local_address: None,
             ipv6,
             mtu,
             os_tun,
@@ -154,6 +197,7 @@ impl WireguardTunnelC {
                 tunnel_id: rest_info.tunnel_id,
                 peer_node_id: rest_info.peer_node_id,
                 ipv6: rest_info.endpoint_ipv6,
+                local_address: rest_info.local_address,
                 mtu: tunnel_mtu,
                 fec,
                 proxy,
@@ -304,6 +348,7 @@ impl WireguardTunnelC {
         if self.tunnel_id != rest_info.tunnel_id || self.peer_node_id != rest_info.peer_node_id {
             return Err("Tunnel ID or peer node ID mismatch".into());
         }
+        self.local_address = rest_info.local_address;
         #[cfg(target_os = "linux")]
         let transport_failed = self.faketcp.as_ref().is_some_and(|bridge| !bridge.is_running());
         #[cfg(not(target_os = "linux"))]
@@ -433,6 +478,61 @@ impl WireguardTunnelC {
         self.os_tun.is_connected().unwrap_or(false)
     }
 
+    pub(super) async fn reconcile_local_address(&self, desired: Option<Ipv4Addr>) -> Result<(), Box<dyn Error>> {
+        Self::reconcile_interface_address(self.os_tun.get_interface_name(), desired).await
+    }
+
+    pub(super) async fn reconcile_interface_address(interface: &str, desired: Option<Ipv4Addr>) -> Result<(), Box<dyn Error>> {
+        #[cfg(target_os = "linux")]
+        {
+            use futures_util::TryStreamExt;
+            use rtnetlink::packet_route::address::AddressAttribute;
+            let (connection, handle, _) = rtnetlink::new_connection()?;
+            let task = tokio::spawn(connection);
+            // Abort the netlink connection even if topology reconciliation is cancelled.
+            struct ConnectionTask(tokio::task::JoinHandle<()>);
+            impl Drop for ConnectionTask { fn drop(&mut self) { self.0.abort(); } }
+            let _task = ConnectionTask(task);
+            let index = handle.link().get().match_name(interface.to_owned())
+                .execute().try_next().await?.ok_or("WireGuard interface missing")?.header.index;
+            let mut addresses = handle.address().get().execute();
+            let mut present = false;
+            let mut obsolete = Vec::new();
+            while let Some(address) = addresses.try_next().await? {
+                let owned = (address.header.index == index).then(|| managed_ipv4(&address)).flatten();
+                if let Some(ip) = owned {
+                    if Some(ip) == desired && !address.attributes.iter().any(|a| matches!(a, AddressAttribute::Broadcast(_))) { present = true; }
+                    else { obsolete.push(address); }
+                } else if let Some(ip) = desired {
+                    if address.attributes.iter().any(|attr| matches!(attr, AddressAttribute::Local(value) | AddressAttribute::Address(value) if *value == std::net::IpAddr::V4(ip))) {
+                        return Err(format!("WireGuard address {ip} already exists without ownership on this interface").into());
+                    }
+                }
+            }
+            for address in obsolete { handle.address().del(address).execute().await?; }
+            if let Some(ip) = desired.filter(|_| !present) {
+                let mut request = handle.address().add(index, ip.into(), 31);
+                // rtnetlink synthesizes a broadcast address, which is the opposite /31 endpoint.
+                request.message_mut().attributes.retain(|a| !matches!(a, AddressAttribute::Broadcast(_)));
+                request.message_mut().attributes.push(AddressAttribute::Protocol(MANAGED_IPV4_PROTOCOL));
+                request.execute().await?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if desired.is_some() { return Err("managed WireGuard IPv4 addresses require Linux".into()); }
+        #[cfg(not(target_os = "linux"))]
+        let _ = interface;
+        Ok(())
+    }
+
+    pub(super) fn local_address(&self) -> Option<Ipv4Addr> { self.local_address }
+
+    pub(super) async fn update_local_address(&mut self, desired: Option<Ipv4Addr>) -> Result<(), Box<dyn Error>> {
+        self.reconcile_local_address(desired).await?;
+        self.local_address = desired;
+        Ok(())
+    }
+
     async fn ensure_up(&mut self) -> Result<(), Box<dyn Error>> {
         let ifname = self.os_tun.get_interface_name().to_string();
 
@@ -443,6 +543,7 @@ impl WireguardTunnelC {
         if !contain_current_addr {
             crate::interface::add_addr(ifname.clone(), llipv6.into()).await?;
         }
+        self.reconcile_local_address(self.local_address).await?;
 
         if self.os_tun.get_mtu().await.is_ok_and(|mtu| mtu != self.mtu as u32) {
             crate::interface::link_down(ifname.clone()).await?;
@@ -482,6 +583,12 @@ impl WireguardTunnelC {
 }
 
 impl DaemonMemory {
+    pub(in crate::daemon) async fn live_wireguard_stats(&self) -> Vec<cat4igp_shared::control::WireguardStats> {
+        let active = self.wireguard.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || active.values().filter_map(|t| t.os_tun.live_stats(t.tunnel_id)).collect())
+            .await.unwrap_or_default()
+    }
+
     pub async fn wireguard_mapped_addr(&self, tunnel_id: i32, server: SocketAddr, timeout: std::time::Duration) -> Result<SocketAddr, String> {
         let tunnels = self.wireguard.lock().await;
         let tunnel = tunnels.get(&tunnel_id).ok_or_else(|| format!("unknown WireGuard tunnel {tunnel_id}"))?;
@@ -590,6 +697,10 @@ impl DaemonMemory {
             let tunnel_arc = Arc::new(tunnel.clone());
             if let Some(existing) = active.get_mut(&tunnel.tunnel_id) {
                 if switched.contains(&tunnel.tunnel_id) || preserved.contains(&tunnel.tunnel_id) {
+                    if let Err(error) = existing.update_local_address(tunnel.local_address).await {
+                        errors.push(format!("failed to reconcile address for tunnel {}: {error}", tunnel.tunnel_id));
+                        failed.insert(tunnel.tunnel_id);
+                    }
                     continue;
                 }
                 if let Err(error) = existing.update_from_rest(tunnel_arc, memory_arc.clone()).await {
@@ -661,6 +772,48 @@ async fn matching_mtu_still_brings_wireguard_up() {
     let output = std::process::Command::new("ip").args(["-o", "link", "show", "wgactivate"]).output().unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).contains("UP"));
     assert!(std::process::Command::new("ip").args(["link", "del", "wgactivate"]).status().unwrap().success());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+#[ignore = "requires an isolated network namespace and CAP_NET_ADMIN"]
+async fn managed_address_updates_preserve_unmanaged_addresses() {
+    fn ip(args: &[&str]) {
+        let output = std::process::Command::new("ip").args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let interface = "wgaddress";
+    ip(&["link", "add", interface, "type", "wireguard"]);
+    ip(&["address", "add", "169.254.11.2/31", "dev", interface]);
+    let unmanaged = "169.254.11.2".parse().unwrap();
+    let first = "169.254.12.2".parse().unwrap();
+    let second = "169.254.13.3".parse().unwrap();
+    assert!(WireguardTunnelC::reconcile_interface_address(interface, Some(unmanaged)).await.is_err());
+    ip(&["address", "add", "169.254.12.2/31", "broadcast", "169.254.12.3", "dev", interface, "proto", &u8::from(MANAGED_IPV4_PROTOCOL).to_string()]);
+    for desired in [Some(first), Some(first), Some(second), None] {
+        WireguardTunnelC::reconcile_interface_address(interface, desired).await.unwrap();
+        let output = std::process::Command::new("ip").args(["-o", "-4", "addr", "show", "dev", interface]).output().unwrap();
+        assert!(output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(" brd "));
+        let addresses = crate::interface::get_addr(interface.to_owned()).await.unwrap();
+        assert!(addresses.contains(&"169.254.11.2/31".parse().unwrap()));
+        for ip in [first, second] {
+            assert_eq!(addresses.contains(&ipnet::IpNet::new(std::net::IpAddr::V4(ip), 31).unwrap()), desired == Some(ip));
+        }
+    }
+    ip(&["link", "del", interface]);
+}
+
+#[test]
+fn snapshot_address_is_optional_on_wire() {
+    let mut tunnel = isolation_info(1);
+    let without = serde_json::to_value(&tunnel).unwrap();
+    assert!(without.get("local_address").is_none());
+    assert_eq!(serde_json::from_value::<WireguardTunnelInfo>(without).unwrap().local_address, None);
+    tunnel.local_address = Some(Ipv4Addr::new(169, 254, 12, 3));
+    let with = serde_json::to_value(&tunnel).unwrap();
+    assert_eq!(with["local_address"], "169.254.12.3");
+    assert_eq!(serde_json::from_value::<WireguardTunnelInfo>(with).unwrap().local_address, tunnel.local_address);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -763,6 +916,7 @@ fn wireguard_interface_names_include_full_tunnel_id() {
     use crate::tunnel::shared::Tunnel;
     let mut info = WireguardTunnelInfo {
         tunnel_id: 1, peer_node_id: 2, public_key: String::new(), preferred_port: 0,
+        local_address: None,
         remote_endpoint: None, local_answered: cat4igp_shared::custom_type::WireguardAnswered::Unanswered,
         remote_response: cat4igp_shared::custom_type::WireguardAnswered::Unanswered,
         mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0,
@@ -808,6 +962,7 @@ async fn active_kernel_mapping_refresh_does_not_rebind_or_disturb_socket() {
 fn isolation_info(id: i32) -> WireguardTunnelInfo {
     WireguardTunnelInfo {
         tunnel_id: id, peer_node_id: id + 100, public_key: String::new(), preferred_port: 0,
+        local_address: None,
         remote_endpoint: None, local_answered: WireguardAnswered::Answered,
         remote_response: WireguardAnswered::Answered, mtu: 1420, endpoint_ipv6: false,
         fec: false, faketcp: false, created_at: 0, updated_at: 0,

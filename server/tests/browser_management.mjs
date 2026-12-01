@@ -233,6 +233,22 @@ try {
         button.classList.contains('Mui-disabled') && getComputedStyle(button).pointerEvents === 'none');
   })()`), true, 'number label and steppers retain native MUI disabled styling');
   await keys(' ');
+  for (const [version, mtu] of [[2, 1320], [3, 1100]]) {
+    const name = `auto_l2tp_v${version}`;
+    await tabTo(`input[name=${name}]`);
+    await keys(' ');
+    const label = `L2TPv${version} MTU (optional)`;
+    const input = `Array.from(document.querySelectorAll('label')).find(l => l.textContent === ${JSON.stringify(label)})?.control`;
+    await wait(`!!(${input})`);
+    await evaluate(`(${input}).focus()`);
+    await keys(String(mtu));
+    await tab();
+    assert.equal(await numberValue(`${name}_mtu`), String(mtu));
+    await tabTo(`input[name=${name}]`, true);
+    await keys(' ');
+    assert.equal(await evaluate(`new FormData(document.querySelector('input[name=auto]').form).has('${name}_mtu')`), false);
+    await tabTo('input[name=auto]', true);
+  }
   await labels(numberInput('mtu'));
   await outlined(numberInput('mtu'));
   assert.equal(await evaluate(`(() => {
@@ -292,9 +308,11 @@ try {
   assert.equal(await evaluate(`document.activeElement.getAttribute('aria-label')`), menuLabel);
   await click(menuLabel);
   await wait(`!!document.querySelector('[role=menuitem]')`);
-  await evaluate(`Array.from(document.querySelectorAll('[role=menuitem]')).find(b => b.textContent.startsWith('Rename mesh #')).click()`);
+  assert.equal(await evaluate(`document.querySelectorAll('[role=menuitem]').length`), 3);
+  await evaluate(`Array.from(document.querySelectorAll('[role=menuitem]')).find(b => b.textContent === 'Edit mesh…').click()`);
   await wait(`!!document.querySelector('[role=dialog] input[name=name]')`);
   await wait(`document.activeElement.name === 'name'`);
+  assert.equal(await evaluate(`!!document.querySelector('[role=dialog] input[name=dedicated_wireguard]')`), false);
   assert.equal(await evaluate(`(() => {
     const dialog = document.querySelector('[role=dialog]');
     const save = dialog.querySelector('.MuiDialogActions-root button[type=submit]');
@@ -359,7 +377,11 @@ try {
     const inventory = {
       nodes: [1, 2].map(id => ({ id, name: 'Fixture node ' + id, created_at: '', last_seen: null })),
       meshes: [1, 2].map(id => ({ id, name: 'Fixture mesh ' + id, auto_wireguard: true, mtu: 1420, fec: id === 2, wireguard_family: id === 2 ? 'ipv6' : 'both' })),
-      memberships: [{ node_id: 1, mesh_id: 1 }, { node_id: 2, mesh_id: 2 }], invites: [], tunnels: [], l2tp_tunnels: [], l2tp_v2_tunnels: []
+      memberships: [{ node_id: 1, mesh_id: 1 }, { node_id: 2, mesh_id: 2 }], invites: [],
+      tunnels: [{ id: 7, node_id_peer1: 2, node_id_peer2: 1, ipv6: false, mtu: 1420, intents: [],
+        live_peer1: { peer_endpoint: '198.51.100.2:53123', local_bridge: false, last_handshake_ms: Date.now(), reported_at_ms: Date.now(), tx_bytes: '723', rx_bytes: '512' },
+        endpoint_peer1: '192.0.2.2:51820', endpoint_peer2: '192.0.2.1:51820', address_peer1: '10.20.0.2', address_peer2: '10.20.0.1' }],
+      l2tp_tunnels: [], l2tp_v2_tunnels: []
     };
     window.membershipFixture = { inventory, writes: [], restore: () => { window.fetch = original; } };
     window.fetch = async (path, options) => {
@@ -400,7 +422,7 @@ try {
   await click('Refresh');
   await nav('Meshes');
   await wait(`document.querySelector('.inventory tbody')?.textContent.includes('Fixture mesh 2')`);
-  assert.equal(await evaluate(`Array.from(document.querySelectorAll('.inventory thead th')).map(c => c.textContent).join(',')`), 'Mesh,Auto WireGuard,Actions');
+  assert.equal(await evaluate(`Array.from(document.querySelectorAll('.inventory thead th')).map(c => c.textContent).join(',')`), 'Mesh,Auto WireGuard,Auto L2TP,Actions');
   assert.equal(await evaluate(`document.querySelector('.inventory tbody tr:first-child td').textContent.trim()`), 'MTU 1420 · IPv4 + IPv6');
   assert.equal(await evaluate(`document.querySelector('.inventory tbody tr:last-child td').textContent.trim()`), 'MTU 1420 · FEC enabled · IPv6');
   await nav('Nodes');
@@ -438,12 +460,118 @@ try {
     { action: 'remove_membership', mesh_id: 2, node_id: 1 },
   ]);
   assert.ok(writes.every(w => /^[0-9a-f-]{36}$/.test(w.key)));
+  await nav('Tunnels');
+  await wait(`document.querySelector('h1')?.textContent === 'Tunnels'`);
+  await wait(`document.querySelector('[role=tabpanel]')?.textContent.includes('198.51.100.2:53123')`);
+  assert.match(await evaluate(`document.querySelector('[role=tabpanel]').textContent`), /192\.0\.2\.2:51820.*Running.*198\.51\.100\.2:53123.*TX 723 B.*RX 512 B.*No report/s);
+  assert.equal(await evaluate(`document.querySelector('[role=tab][aria-selected=true]').textContent`), 'WireGuard');
+  assert.equal(await evaluate(`!!Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Add L2TPv2 tunnel')`), false);
+  const formData = async () => JSON.parse(await evaluate(`JSON.stringify(Object.fromEntries(new FormData(document.querySelector('[role=dialog] form'))))`));
+  async function choose(label, option) {
+    await evaluate(`Array.from(document.querySelectorAll('[role=dialog] [role=combobox]')).find(select =>
+      select.getAttribute('aria-labelledby')?.split(' ').some(id => document.getElementById(id)?.textContent.startsWith(${JSON.stringify(label)})))
+      .dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
+    const match = `Array.from(document.querySelectorAll('[role=option]')).find(item => item.textContent === ${JSON.stringify(option)})`;
+    await wait(`!!(${match})`);
+    await evaluate(`(${match}).click()`);
+    await wait(`!document.querySelector('[role=listbox]')`);
+  }
+  async function closeTunnelDialog() {
+    await keys('\uE00C');
+    await wait(`!Array.from(document.querySelectorAll('[role=dialog] form')).some(form => form.getClientRects().length > 0 && !form.closest('[aria-hidden=true]'))`);
+  }
+  assert.equal(await evaluate(`!!document.querySelector('input[name=node_id_peer1]')`), false);
+  await click('Add WireGuard tunnel');
+  await wait(`!!document.querySelector('[role=dialog] form')`);
+  assert.equal((await formData()).mtu, '1420');
+  await closeTunnelDialog();
+  for (const [version, modeLabel, wireguardOption] of [
+    [3, 'Security mode', 'L2TP over WireGuard'],
+    [2, 'L2TPv2 security mode', 'L2TPv2 over WireGuard'],
+  ]) {
+    await click(`L2TPv${version}`);
+    assert.equal(await evaluate(`document.querySelector('[role=tabpanel]').getAttribute('aria-labelledby')`), `tunnel-tab-l2tpv${version}`);
+    await click(`Add L2TPv${version} tunnel`);
+    await wait(`!!document.querySelector('[role=dialog] form')`);
+    const defaults = await formData();
+    for (const peer of [1, 2]) {
+      const port = Number(defaults[`udp_port_peer${peer}`]);
+      assert.ok(Number.isInteger(port) && port >= 1024 && port <= 65535);
+      if (version === 3) {
+        assert.match(defaults[`cookie_peer${peer}`], /^[0-9a-f]{16}$/);
+        const session = Number(defaults[`session_id_peer${peer}`]);
+        assert.ok(Number.isInteger(session) && session >= 1 && session <= 0xffffffff);
+      }
+    }
+    assert.notEqual(defaults.udp_port_peer1, defaults.udp_port_peer2);
+    if (version === 2) {
+      assert.match(defaults.secret, /^[0-9a-f]{64}$/);
+      assert.match(defaults.address_peer1, /^10\.\d+\.\d+\.\d+$/);
+      assert.notEqual(defaults.address_peer1, defaults.address_peer2);
+    }
+    await choose(modeLabel, wireguardOption);
+    await choose('Underlying WireGuard tunnel', '#7: Fixture node 2 · #2 / Fixture node 1 · #1');
+    const underlay = await formData();
+    assert.equal(underlay.node_id_peer1, '2');
+    assert.equal(underlay.node_id_peer2, '1');
+    assert.equal(underlay.endpoint_peer1, '10.20.0.2');
+    assert.equal(underlay.endpoint_peer2, '10.20.0.1');
+    if (version === 2) {
+      assert.equal(underlay.address_peer1, defaults.address_peer1);
+      assert.equal(underlay.address_peer2, defaults.address_peer2);
+    }
+    await closeTunnelDialog();
+  }
+  await nav('Nodes');
+  await wait(`!!document.querySelector('[aria-label="Actions for node #1"]')`);
+  await manage('Actions for node #1', 'Manage memberships');
   await evaluate(`window.membershipFixture.inventory.nodes = window.membershipFixture.inventory.nodes.filter(n => n.id !== 1)`);
   await click('Refresh');
   await wait(`document.querySelector('.inventory')?.textContent.includes('This node is no longer available.')`);
   await click('Back to Nodes');
   await evaluate(`window.membershipFixture.restore(); delete window.membershipFixture`);
   console.log('PASS browser: scoped membership fixtures, remaining choices, add/remove bodies + keys, confirmations, back/focus, navigation reset, deleted selection');
+  await click('Refresh');
+  await nav('Meshes');
+  await wait(`document.querySelector('[aria-label="Meshes inventory"]')?.textContent.includes('HTTPS smoke') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+  await evaluate(`document.querySelector('input[name=name]').focus()`);
+  await keys('Sharing smoke');
+  await click('Create mesh');
+  await wait(`document.querySelector('.inventory tbody').textContent.includes('Sharing smoke')`);
+  const sharingRow = `Array.from(document.querySelectorAll('.inventory tbody tr')).find(row => row.textContent.includes('Sharing smoke'))`;
+  const sharingMenu = await evaluate(`(${sharingRow}).querySelector('button').getAttribute('aria-label')`);
+  const editMesh = () => manage(sharingMenu, 'Edit mesh…');
+  const dialog = '[role=dialog]';
+  async function toggleMeshSetting(name) {
+    await evaluate(`document.querySelector('${dialog} input[name=${name}]').focus()`);
+    await keys(' ');
+  }
+  await editMesh();
+  await wait(`!!document.querySelector('${dialog} input[name=dedicated_wireguard]')`);
+  assert.match(await evaluate(`document.querySelector('${dialog}').textContent`), /Traffic may be interrupted/);
+  await toggleMeshSetting('dedicated_wireguard');
+  await click('Cancel');
+  await wait(`!document.querySelector('${dialog}')`);
+  assert.equal(await evaluate(`(${sharingRow}).textContent.includes('Dedicated')`), false);
+  await editMesh();
+  await wait(`!!document.querySelector('${dialog} input[name=dedicated_wireguard]')`);
+  await evaluate(`document.querySelector('${dialog} input[name=name]').focus()`);
+  await keys('\uE010'); // End.
+  await keys(' edited');
+  await toggleMeshSetting('dedicated_wireguard');
+  await toggleMeshSetting('fec');
+  await toggleMeshSetting('faketcp');
+  await evaluate(`Array.from(document.querySelectorAll('${dialog} label')).find(l => l.textContent.startsWith('WireGuard MTU')).control.focus()`);
+  await keys('\uE013'); // ArrowUp.
+  await tab();
+  await click('Save');
+  await wait(`(${sharingRow})?.textContent.includes('Sharing smoke edited') && (${sharingRow}).textContent.includes('MTU 1421 · FEC enabled · FakeTCP enabled · Dedicated') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+  await editMesh();
+  await wait(`document.querySelector('${dialog} input[name=dedicated_wireguard]')?.checked`);
+  await toggleMeshSetting('dedicated_wireguard');
+  await click('Save');
+  await wait(`(${sharingRow})?.textContent.includes('MTU 1421 · FEC enabled · FakeTCP enabled · IPv4 + IPv6') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+  console.log('PASS browser: consolidated mesh settings, cancellation, and combined save');
   await command('storage.setCookie', { cookie: { name: '__Host-cat4igp', value: { type: 'string', value: config.expired }, domain: 'localhost', path: '/', secure: true, httpOnly: true, sameSite: 'strict', expiry: Math.floor(Date.now()/1000)+900 } });
   assert.ok((await cookies())[0].value.value === config.expired, 'synthetic expired token was not retained');
   assert.equal(await evaluate(`fetch('/admin/me').then(r=>r.status)`), 401);

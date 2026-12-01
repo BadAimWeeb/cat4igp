@@ -73,6 +73,7 @@ async fn paired_snapshot_dependency_recovery() {
     let wg = WireguardTunnelInfo {
         tunnel_id: 50, peer_node_id: (2-index) as i32, public_key: keys[1-index].get_public().to_base64(),
         preferred_port: 41500, remote_endpoint: Some(format!("192.0.2.{}:41500", 2-index)),
+        local_address: None,
         local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered,
         mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0,
         refresh_mode: Default::default(), refresh: Default::default(),

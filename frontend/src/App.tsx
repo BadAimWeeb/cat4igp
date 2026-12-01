@@ -29,9 +29,32 @@ import {
   ListItemButton,
   ListItemText,
   Paper,
+  Tab,
+  Tabs,
   ThemeProvider,
   createTheme,
 } from "@mui/material";
+
+function TunnelTabs({ data, disabled, confirmed, meshName, nodeName }: {
+  data: Inventory;
+  disabled: boolean;
+  confirmed: (payload: object, label: string, warning: string) => void;
+  meshName: (id: number | null) => string;
+  nodeName: (id: number) => string;
+}) {
+  const [protocol, setProtocol] = useState("wireguard");
+  return <>
+    <Tabs value={protocol} onChange={(_, value: string) => setProtocol(value)} aria-label="Tunnel protocols" selectionFollowsFocus>
+      {[["wireguard", "WireGuard"], ["l2tpv2", "L2TPv2"], ["l2tpv3", "L2TPv3"]].map(([id, label]) =>
+        <Tab key={id} value={id} label={label} id={`tunnel-tab-${id}`} aria-controls={`tunnel-panel-${id}`} />)}
+    </Tabs>
+    <div role="tabpanel" id={`tunnel-panel-${protocol}`} aria-labelledby={`tunnel-tab-${protocol}`}>
+      {protocol === "wireguard" ? <Tunnels tunnels={data.tunnels} nodes={data.nodes} disabled={disabled} confirmed={confirmed} meshName={meshName} nodeName={nodeName} />
+        : protocol === "l2tpv2" ? <L2tpV2Tunnels data={data} disabled={disabled} confirmed={confirmed} nodeName={nodeName} />
+        : <L2tpTunnels data={data} disabled={disabled} confirmed={confirmed} nodeName={nodeName} />}
+    </div>
+  </>;
+}
 
 // ponytail: MD2 visual tokens with maintained MUI; adopt MD3 tokens only when requested.
 const makeTheme = (mode: Mode) =>
@@ -106,7 +129,6 @@ export function App() {
   const [editing, setEditing] = useState<{
     id: number;
     name: string;
-    kind?: "node" | "mesh";
   }>();
   const [session, setSession] = useState<"checking" | "out" | "in">("checking");
   const [tab, setTab] = useState<Tab>("Nodes");
@@ -352,11 +374,11 @@ export function App() {
       start(
         "/admin/actions",
         {
-          action: editing?.kind === "mesh" ? "rename_mesh" : "rename_node",
+          action: "rename_node",
           id,
           name,
         },
-        `Rename ${editing?.kind ?? "node"} #${id}`,
+        `Rename node #${id}`,
       );
       setEditing(undefined);
     } catch (e) {
@@ -376,6 +398,11 @@ export function App() {
           action: "create_mesh",
           name: checkedName(String(values.get("name"))),
           auto_wireguard: auto,
+          ...(auto && values.get("dedicated_wireguard") === "on" ? { dedicated_wireguard: true } : {}),
+          auto_l2tp_v2: auto && values.get("auto_l2tp_v2") === "on",
+          auto_l2tp_v3: auto && values.get("auto_l2tp_v3") === "on",
+          ...(auto && values.get("auto_l2tp_v2_mtu") ? { auto_l2tp_v2_mtu: Number(values.get("auto_l2tp_v2_mtu")) } : {}),
+          ...(auto && values.get("auto_l2tp_v3_mtu") ? { auto_l2tp_v3_mtu: Number(values.get("auto_l2tp_v3_mtu")) } : {}),
           ...(auto ? { wireguard_family: values.get("wireguard_family") } : {}),
           fec: auto && values.get("fec") === "on",
           faketcp: auto && values.get("faketcp") === "on",
@@ -664,21 +691,13 @@ export function App() {
                         confirmed={confirmed}
                         meshName={meshName}
                         manage={(id) => setScope({ kind: "mesh", id })}
-                        edit={(mesh) => setEditing({ ...mesh, kind: "mesh" })}
-                        setMtu={(id, mtu) =>
-                          start(
-                            "/admin/actions",
-                            { action: "set_mesh_mtu", id, mtu },
-                            `Update WireGuard MTU for ${meshName(id)}`,
-                          )
-                        }
+                        save={(id, changes) => {
+                          if (changes.name !== undefined) checkedName(changes.name);
+                          start("/admin/actions", { action: "update_mesh", id, ...changes }, `Update ${meshName(id)}`);
+                        }}
                       />
                     ) : tab === "Tunnels" ? (
-                      <>
-                        <Tunnels tunnels={data.tunnels} disabled={disabled} confirmed={confirmed} meshName={meshName} nodeName={nodeName} />
-                        <L2tpTunnels data={data} disabled={disabled} confirmed={confirmed} nodeName={nodeName} />
-                        <L2tpV2Tunnels data={data} disabled={disabled} confirmed={confirmed} nodeName={nodeName} />
-                      </>
+                      <TunnelTabs data={data} disabled={disabled} confirmed={confirmed} meshName={meshName} nodeName={nodeName} />
                     ) : tab === "Invites" ? (
                       <Invites
                         invites={data.invites}
@@ -721,7 +740,6 @@ export function App() {
       </div>
       <RenameNode
         editing={editing}
-        kind={editing?.kind}
         signedIn={session === "in"}
         disabled={disabled}
         close={() => setEditing(undefined)}

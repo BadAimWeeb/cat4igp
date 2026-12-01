@@ -10,6 +10,7 @@ pub(super) async fn ensure_removable(interface: &str) -> Result<(), String> {
         let expected = crate::interface::generate_ipv6_lla_from_seed(interface.as_bytes().to_vec());
         let mut addresses = handle.address().get().set_link_index_filter(index).execute();
         while let Some(address) = addresses.try_next().await.map_err(|e| e.to_string())? {
+            if super::wireguard::managed_ipv4(&address).is_some() { continue; }
             let owned = address.attributes.iter().any(|a| matches!(a, AddressAttribute::Protocol(AddressProtocol::Other(253))));
             let ips = address.attributes.iter().filter_map(|a| match a { AddressAttribute::Address(ip) | AddressAttribute::Local(ip) => Some(*ip), _ => None });
             if !owned && ips.into_iter().any(|ip| ip != expected) {

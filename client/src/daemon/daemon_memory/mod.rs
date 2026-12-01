@@ -258,6 +258,7 @@ async fn two_port_exhaustion_preserves_active_tunnels_and_converges_after_remova
     let info = |id| WireguardTunnelInfo {
         tunnel_id: id, peer_node_id: 100 + id, public_key: peer.clone(),
         preferred_port: 0, remote_endpoint: Some("192.0.2.2:51920".into()),
+        local_address: None,
         local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered,
         mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false,
         created_at: 0, updated_at: 0, refresh_mode: Default::default(), refresh: Default::default(),

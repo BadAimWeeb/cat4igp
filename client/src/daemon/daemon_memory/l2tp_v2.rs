@@ -1,4 +1,5 @@
 use super::{DaemonMemory, l2tp::{add_host_address, delete_host_address, reject_address_conflict}, l2tp_v2_policy::Policy};
+use super::wireguard::matches_managed_pair;
 use crate::tunnel::{l2tp_v2::L2tpV2Tunnel, shared::Tunnel};
 use cat4igp_shared::{control::{L2tpV2TunnelInfo, TopologySnapshot}, custom_type::WireguardAnswered};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -7,7 +8,7 @@ pub(super) struct ActiveL2tpV2 {
     info: L2tpV2TunnelInfo,
     tunnel: L2tpV2Tunnel,
     underlay: Option<String>,
-    wg_flags: Option<(bool, bool)>,
+    wg_flags: Option<(bool, bool, bool, Option<Ipv4Addr>)>,
     policy: Option<Policy>,
     owned_address: bool,
     cleanup_pending: bool,
@@ -42,8 +43,13 @@ fn outer_conflict(snapshot: &TopologySnapshot, remote: Ipv4Addr) -> bool {
 fn address_conflict(snapshot: &TopologySnapshot, info: &L2tpV2TunnelInfo) -> bool {
     let (Ok(local), Ok(remote)) = (info.local_endpoint.parse::<Ipv4Addr>(), info.remote_endpoint.parse::<Ipv4Addr>()) else { return true; };
     let overlaps = |a: &str, b: &str| [a, b].iter().filter_map(|s| s.parse::<Ipv4Addr>().ok()).any(|ip| ip == local || ip == remote);
-    snapshot.l2tp_v2_tunnels.iter().any(|other| other.tunnel_id != info.tunnel_id && (info.wireguard_tunnel_id.is_some() || other.wireguard_tunnel_id.is_some()) && overlaps(&other.local_endpoint, &other.remote_endpoint))
-        || snapshot.l2tp_tunnels.iter().any(|other| (info.wireguard_tunnel_id.is_some() || other.wireguard_tunnel_id.is_some()) && overlaps(&other.local_endpoint, &other.remote_endpoint))
+    let share = |wg: Option<i32>, a: &str, b: &str, local_port, remote_port| {
+        wg.is_some() && wg == info.wireguard_tunnel_id && local_port != info.local_port && remote_port != info.remote_port
+            && a.parse::<Ipv4Addr>() == Ok(local) && b.parse::<Ipv4Addr>() == Ok(remote)
+            && snapshot.tunnels.iter().any(|t| Some(t.tunnel_id) == wg && matches_managed_pair(t.local_address, local.into(), remote.into()))
+    };
+    snapshot.l2tp_v2_tunnels.iter().any(|other| other.tunnel_id != info.tunnel_id && (info.wireguard_tunnel_id.is_some() || other.wireguard_tunnel_id.is_some()) && overlaps(&other.local_endpoint, &other.remote_endpoint) && !share(other.wireguard_tunnel_id, &other.local_endpoint, &other.remote_endpoint, other.local_port, other.remote_port))
+        || snapshot.l2tp_tunnels.iter().any(|other| (info.wireguard_tunnel_id.is_some() || other.wireguard_tunnel_id.is_some()) && overlaps(&other.local_endpoint, &other.remote_endpoint) && !share(other.wireguard_tunnel_id, &other.local_endpoint, &other.remote_endpoint, other.local_port, other.remote_port))
 }
 
 impl DaemonMemory {
@@ -72,7 +78,7 @@ impl DaemonMemory {
                 !snapshot.tunnels.iter().any(|t| t.tunnel_id == wg && t.peer_node_id == existing.info.peer_node_id
                     && matches!(t.local_answered, WireguardAnswered::Answered)
                     && matches!(t.remote_response, WireguardAnswered::Answered)
-                    && existing.wg_flags == Some((t.endpoint_ipv6, t.fec)))
+                    && existing.wg_flags == Some((t.endpoint_ipv6, t.fec, t.faketcp, t.local_address)))
             });
             let conflict = address_conflict(snapshot, &existing.info) || (existing.underlay.is_some() && existing.info.remote_endpoint.parse().ok().is_some_and(|ip| outer_conflict(snapshot, ip)));
             (snapshot.l2tp_v2_tunnels.iter().find(|info| info.tunnel_id == *id) != Some(&existing.info)
@@ -107,17 +113,18 @@ impl DaemonMemory {
             let local: Ipv4Addr = info.local_endpoint.parse().map_err(|_| "invalid L2TPv2 local address")?;
             let remote: Ipv4Addr = info.remote_endpoint.parse().map_err(|_| "invalid L2TPv2 remote address")?;
             if address_conflict(snapshot, info) { return Err(format!("L2TPv2 local or remote address is reused for tunnel {}", info.tunnel_id)); }
-            let (underlay, wg_flags) = if let Some(id) = info.wireguard_tunnel_id {
+            let (underlay, wg_flags, managed) = if let Some(id) = info.wireguard_tunnel_id {
                 if outer_conflict(snapshot, remote) { return Err("L2TPv2 remote address conflicts with a WireGuard outer endpoint".into()); }
                 let dependency = snapshot.tunnels.iter().find(|t| t.tunnel_id == id && t.peer_node_id == info.peer_node_id
                     && matches!(t.local_answered, WireguardAnswered::Answered) && matches!(t.remote_response, WireguardAnswered::Answered))
                     .ok_or_else(|| format!("L2TPv2 {} requires a ready WireGuard tunnel {id}", info.tunnel_id))?;
-                let flags = Some((dependency.endpoint_ipv6, dependency.fec));
+                let flags = Some((dependency.endpoint_ipv6, dependency.fec, dependency.faketcp, dependency.local_address));
+                let managed = matches_managed_pair(dependency.local_address, local.into(), remote.into());
                 let wg = self.wireguard.lock().await;
                 let dependency = wg.get(&id).ok_or_else(|| format!("L2TPv2 {} requires active WireGuard {id}", info.tunnel_id))?;
                 if dependency.get_peer_node_id() != info.peer_node_id { return Err("L2TPv2 WireGuard peer mismatch".into()); }
-                (Some(dependency.get_os_tun().get_interface_name().to_owned()), flags)
-            } else { (None, None) };
+                (Some(dependency.get_os_tun().get_interface_name().to_owned()), flags, managed)
+            } else { (None, None, false) };
             if let Some(existing) = active.get_mut(&info.tunnel_id) {
                 if existing.info != *info || existing.underlay != underlay || existing.wg_flags != wg_flags || existing.cleanup_pending {
                     return Err("L2TPv2 dependency changed before cleanup".into());
@@ -130,11 +137,7 @@ impl DaemonMemory {
             if let Some(interface) = &underlay {
                 let ip = IpAddr::V4(local);
                 reject_address_conflict(interface, ip).await?;
-                let addresses = crate::interface::get_addr(interface.clone()).await.map_err(|e| e.to_string())?;
-                if addresses.iter().any(|a| a.addr() == ip) {
-                    return Err(format!("L2TPv2 local address {local} already exists"));
-                }
-                policy = match Policy::setup(interface, local, remote, info.tunnel_id).await {
+                policy = match Policy::setup_underlay(interface, local, remote, info.tunnel_id, managed).await {
                     Ok(policy) => Some(policy),
                     Err((error, remaining)) => {
                         if let Some(policy) = remaining {
@@ -143,15 +146,17 @@ impl DaemonMemory {
                         return Err(error);
                     }
                 };
-                if let Err(error) = add_host_address(interface, ip).await {
-                    let mut state = ActiveL2tpV2 { info: info.clone(), tunnel, underlay, wg_flags, policy, owned_address, cleanup_pending: true };
-                    if let Err(rollback) = state.destroy().await {
-                        active.insert(info.tunnel_id, state);
-                        return Err(format!("{error}; rollback: {rollback}"));
+                if !managed {
+                    if let Err(error) = add_host_address(interface, ip).await {
+                        let mut state = ActiveL2tpV2 { info: info.clone(), tunnel, underlay, wg_flags, policy, owned_address, cleanup_pending: true };
+                        if let Err(rollback) = state.destroy().await {
+                            active.insert(info.tunnel_id, state);
+                            return Err(format!("{error}; rollback: {rollback}"));
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                    owned_address = true;
                 }
-                owned_address = true;
             }
             if let Err(error) = tunnel.setup().await {
                 let mut state = ActiveL2tpV2 { info: info.clone(), tunnel, underlay, wg_flags, policy, owned_address, cleanup_pending: true };
@@ -301,6 +306,32 @@ mod tests {
         assert!(DaemonMemory::new(config).reconcile_l2tp_v2(&snapshot).await.unwrap_err().contains("reused"));
     }
 
+    #[test]
+    fn endpoint_sharing_requires_managed_pair_same_link_and_distinct_ports() {
+        let mut first = info();
+        first.wireguard_tunnel_id = Some(10);
+        first.local_endpoint = "169.254.42.2".into();
+        first.remote_endpoint = "169.254.42.3".into();
+        let mut second = first.clone();
+        second.tunnel_id += 1;
+        second.local_port += 1;
+        second.remote_port += 1;
+        let mut snapshot = snapshot(first.clone());
+        snapshot.l2tp_v2_tunnels.push(second);
+        assert!(address_conflict(&snapshot, &first));
+        snapshot.tunnels.push(serde_json::from_value(serde_json::json!({
+            "tunnel_id": 10, "peer_node_id": 2, "public_key": "", "preferred_port": 0,
+            "local_address": "169.254.42.2", "local_answered": "Answered", "remote_response": "Answered",
+            "mtu": 1420, "endpoint_ipv6": false, "fec": false, "faketcp": false, "created_at": 0, "updated_at": 0,
+        })).unwrap());
+        assert!(!address_conflict(&snapshot, &first));
+        snapshot.l2tp_v2_tunnels[1].wireguard_tunnel_id = Some(11);
+        assert!(address_conflict(&snapshot, &first));
+        snapshot.l2tp_v2_tunnels[1].wireguard_tunnel_id = Some(10);
+        snapshot.l2tp_v2_tunnels[1].local_port = first.local_port;
+        assert!(address_conflict(&snapshot, &first));
+    }
+
     #[tokio::test]
     #[ignore = "requires root, xl2tpd, pppd and an isolated network namespace"]
     async fn wireguard_ppp_reconciler_creates_and_removes_resources() {
@@ -314,7 +345,7 @@ mod tests {
         memory.wireguard.lock().await.insert(10, super::super::wireguard::WireguardTunnelC::new(10, 2, false, 1420, os, None));
         let mut value = info(); value.wireguard_tunnel_id = Some(10); value.mtu = 9000;
         let mut snapshot = snapshot(value);
-        snapshot.tunnels.push(WireguardTunnelInfo { tunnel_id: 10, peer_node_id: 2, public_key: String::new(), preferred_port: 41000, remote_endpoint: Some("192.0.2.3:41000".into()), local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered, mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0, refresh_mode: Default::default(), refresh: Default::default() });
+        snapshot.tunnels.push(WireguardTunnelInfo { tunnel_id: 10, peer_node_id: 2, public_key: String::new(), preferred_port: 41000, remote_endpoint: Some("192.0.2.3:41000".into()), local_address: None, local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered, mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0, refresh_mode: Default::default(), refresh: Default::default() });
         // A marker alone cannot prove that an old xl2tpd socket has stopped.
         add_host_address("wgtest", "192.0.2.1".parse().unwrap()).await.unwrap();
         assert!(memory.reconcile_l2tp_v2(&snapshot).await.unwrap_err().contains("already exists"));

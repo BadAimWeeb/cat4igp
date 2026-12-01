@@ -79,6 +79,19 @@ export function createMockApi() {
         node_id_peer1: 1,
         node_id_peer2: 2,
         ipv6: false,
+        endpoint_peer1: "192.0.2.10:51820",
+        endpoint_peer2: "198.51.100.20:51820",
+        live_peer1: {
+          peer_endpoint: "198.51.100.20:60432", local_bridge: false,
+          last_handshake_ms: now - 18_000, reported_at_ms: now,
+          tx_bytes: "2489760", rx_bytes: "927840",
+        },
+        live_peer2: {
+          peer_endpoint: "192.0.2.10:51820", local_bridge: false,
+          last_handshake_ms: now - 18_000, reported_at_ms: now,
+          tx_bytes: "928104", rx_bytes: "2489120",
+        },
+        address_peer1: "169.254.1.0", address_peer2: "169.254.1.1",
         mtu: 1420,
         refresh_mode: "current",
         intents: [
@@ -110,6 +123,9 @@ export function createMockApi() {
   };
   const prune = () => {
     inventory.tunnels = inventory.tunnels.filter((t) => t.intents.length);
+    const parentExists = (id?: number | null) => id == null || inventory.tunnels.some(t => t.id === id);
+    inventory.l2tp_tunnels = inventory.l2tp_tunnels.filter(t => parentExists(t.wireguard_tunnel_id));
+    inventory.l2tp_v2_tunnels = inventory.l2tp_v2_tunnels.filter(t => parentExists(t.wireguard_tunnel_id));
   };
 
   function mutate(
@@ -218,13 +234,25 @@ export function createMockApi() {
       case "create_mesh": {
         if (!Object.hasOwn(b, "fec")) b.fec = false;
         if (!Object.hasOwn(b, "faketcp")) b.faketcp = false;
-        fields(b, ["action", "name", "auto_wireguard", "mtu", "fec", "faketcp", ...(Object.hasOwn(b, "wireguard_family") ? ["wireguard_family"] : [])]);
+        if (!Object.hasOwn(b, "auto_l2tp_v2")) b.auto_l2tp_v2 = false;
+        if (!Object.hasOwn(b, "auto_l2tp_v3")) b.auto_l2tp_v3 = false;
+        fields(b, [
+          "action", "name", "auto_wireguard", "auto_l2tp_v2", "auto_l2tp_v3", "mtu", "fec", "faketcp",
+          ...(Object.hasOwn(b, "wireguard_family") ? ["wireguard_family"] : []),
+          ...(Object.hasOwn(b, "dedicated_wireguard") ? ["dedicated_wireguard"] : []),
+          ...["auto_l2tp_v2_mtu", "auto_l2tp_v3_mtu"].filter(key => Object.hasOwn(b, key)),
+        ]);
         requireValue(
           name(b.name) &&
             typeof b.auto_wireguard === "boolean" &&
+            typeof b.auto_l2tp_v2 === "boolean" &&
+            typeof b.auto_l2tp_v3 === "boolean" &&
             typeof b.fec === "boolean" &&
             typeof b.faketcp === "boolean" &&
-            (b.auto_wireguard || (!b.fec && !b.faketcp)) &&
+            (b.dedicated_wireguard === undefined || b.dedicated_wireguard === false || (b.auto_wireguard && b.dedicated_wireguard === true)) &&
+            (b.auto_wireguard || (!b.fec && !b.faketcp && !b.auto_l2tp_v2 && !b.auto_l2tp_v3)) &&
+            (!Object.hasOwn(b,"auto_l2tp_v2_mtu") || (b.auto_l2tp_v2 && uint(b.auto_l2tp_v2_mtu) && b.auto_l2tp_v2_mtu >= 1280 && b.auto_l2tp_v2_mtu <= 65000)) &&
+            (!Object.hasOwn(b,"auto_l2tp_v3_mtu") || (b.auto_l2tp_v3 && uint(b.auto_l2tp_v3_mtu) && b.auto_l2tp_v3_mtu >= 576 && b.auto_l2tp_v3_mtu <= 65477)) &&
             (!Object.hasOwn(b, "wireguard_family") || (b.auto_wireguard &&
               (b.wireguard_family === "ipv4" || b.wireguard_family === "ipv6" || b.wireguard_family === "both"))) &&
             uint(b.mtu) &&
@@ -236,6 +264,11 @@ export function createMockApi() {
           id,
           name: b.name as string,
           auto_wireguard: b.auto_wireguard as boolean,
+          dedicated_wireguard: b.dedicated_wireguard === true,
+          auto_l2tp_v2: b.auto_l2tp_v2 as boolean,
+          auto_l2tp_v3: b.auto_l2tp_v3 as boolean,
+          auto_l2tp_v2_mtu: b.auto_l2tp_v2_mtu as number | undefined,
+          auto_l2tp_v3_mtu: b.auto_l2tp_v3_mtu as number | undefined,
           mtu: b.auto_wireguard ? (b.mtu as number) : 0,
           fec: b.fec as boolean,
           faketcp: b.faketcp as boolean,
@@ -243,49 +276,68 @@ export function createMockApi() {
         });
         return { committed: true, mesh_id: id };
       }
-      case "set_mesh_mtu": {
-        fields(b, ["action", "id", "mtu"]);
-        const m = mesh(b.id);
-        requireValue(
-          m.auto_wireguard && uint(b.mtu) && b.mtu >= 1280 && b.mtu <= 9000,
-        );
-        m.mtu = b.mtu as number;
-        for (const t of inventory.tunnels)
-          if (
-            t.mtu !== m.mtu &&
-            t.intents.some((i) => i.kind === "mesh" && i.mesh_id === m.id)
-          ) {
-            t.mtu = m.mtu;
-            affected.add(t.node_id_peer1);
-            affected.add(t.node_id_peer2);
-          }
-        break;
-      }
-      case "set_mesh_fec": {
-        fields(b, ["action", "id", "fec"]);
-        const m = mesh(b.id);
-        requireValue(
-          typeof b.fec === "boolean" && (m.auto_wireguard || !b.fec),
-        );
-        m.fec = b.fec as boolean;
-        for (const t of inventory.tunnels)
-          if (t.intents.some((i) => i.kind === "mesh" && i.mesh_id === m.id)) {
-            affected.add(t.node_id_peer1);
-            affected.add(t.node_id_peer2);
-          }
-        break;
-      }
+      case "update_mesh":
+      case "set_mesh_mtu":
+      case "set_mesh_wireguard_sharing":
+      case "set_mesh_fec":
       case "set_mesh_faketcp": {
-        fields(b, ["action", "id", "faketcp"]);
+        const keys = b.action === "update_mesh"
+          ? ["name", "mtu", "dedicated_wireguard", "fec", "faketcp"].filter(key => Object.hasOwn(b, key))
+          : [b.action === "set_mesh_wireguard_sharing" ? "dedicated_wireguard" : String(b.action).slice("set_mesh_".length)];
+        fields(b, ["action", "id", ...keys]);
         const m = mesh(b.id);
-        requireValue(typeof b.faketcp === "boolean" && (m.auto_wireguard || !b.faketcp));
-        if (b.faketcp) requireValue(!inventory.tunnels.some(t => t.refresh_mode === "proxy" && t.intents.some(i => i.kind === "mesh" && i.mesh_id === m.id)), 409, "userspace UDP proxy cannot refresh FakeTCP transport");
-        m.faketcp = b.faketcp as boolean;
-        for (const t of inventory.tunnels)
-          if (t.intents.some((i) => i.kind === "mesh" && i.mesh_id === m.id)) {
+        if (keys.includes("name")) requireValue(name(b.name));
+        if (keys.includes("mtu")) requireValue(m.auto_wireguard && uint(b.mtu) && b.mtu >= 1280 && b.mtu <= 9000);
+        if (keys.includes("dedicated_wireguard")) {
+          requireValue(typeof b.dedicated_wireguard === "boolean", 400, "Invalid sharing policy");
+          requireValue(m.auto_wireguard, 409, "WireGuard sharing requires Auto WireGuard");
+        }
+        for (const key of ["fec", "faketcp"]) {
+          if (keys.includes(key)) requireValue(typeof b[key] === "boolean" && (m.auto_wireguard || (b.action !== "update_mesh" && !b[key])));
+        }
+        const mtu = (b.mtu as number | undefined) ?? m.mtu;
+        const dedicated = (b.dedicated_wireguard as boolean | undefined) ?? !!m.dedicated_wireguard;
+        const fec = (b.fec as boolean | undefined) ?? m.fec;
+        const faketcp = (b.faketcp as boolean | undefined) ?? !!m.faketcp;
+        const changeSharing = dedicated !== !!m.dedicated_wireguard;
+        const changeMtu = mtu !== m.mtu;
+        const owned = inventory.tunnels.filter(t => t.intents.some(i => i.kind === "mesh" && i.mesh_id === m.id));
+        if (b.faketcp === true && !changeSharing && !m.faketcp) {
+          requireValue(!owned.some(t => t.refresh_mode === "proxy" && (!changeMtu || t.mtu === mtu)), 409, "userspace UDP proxy cannot refresh FakeTCP transport");
+        }
+        for (const t of owned) {
+          if (fec !== m.fec || faketcp !== !!m.faketcp) {
             affected.add(t.node_id_peer1);
             affected.add(t.node_id_peer2);
           }
+          if (changeSharing || (changeMtu && t.mtu !== mtu)) {
+            const replacement = !dedicated && inventory.tunnels.find(other =>
+              !(faketcp && other.refresh_mode === "proxy") &&
+              other.mtu === mtu && other.ipv6 === t.ipv6 &&
+              [other.node_id_peer1, other.node_id_peer2].includes(t.node_id_peer1) &&
+              [other.node_id_peer1, other.node_id_peer2].includes(t.node_id_peer2) &&
+              !other.intents.some(i => i.kind === "mesh" && inventory.meshes.some(owner => owner.id === i.mesh_id && owner.dedicated_wireguard)));
+            const intent = { kind: "mesh" as const, mesh_id: m.id };
+            if (replacement) {
+              if (!replacement.intents.some(i => i.kind === "mesh" && i.mesh_id === m.id)) replacement.intents.push(intent);
+            } else if (changeSharing && !dedicated && t.mtu === mtu && !(faketcp && t.refresh_mode === "proxy")) {
+              continue;
+            } else {
+              const id = tunnelId++;
+              const block = 1 + Math.floor(id / 128), octet = 2 * (id % 128);
+              inventory.tunnels.push({ id, mtu, ipv6: t.ipv6, node_id_peer1: t.node_id_peer1, node_id_peer2: t.node_id_peer2,
+                address_peer1: `169.254.${block}.${octet}`, address_peer2: `169.254.${block}.${octet + 1}`, intents: [intent] });
+            }
+            t.intents = t.intents.filter(i => i.kind !== "mesh" || i.mesh_id !== m.id);
+            affected.add(t.node_id_peer1);
+            affected.add(t.node_id_peer2);
+          }
+        }
+        if (keys.includes("name")) m.name = b.name as string;
+        if (keys.includes("mtu")) m.mtu = mtu;
+        if (keys.includes("dedicated_wireguard")) m.dedicated_wireguard = dedicated;
+        if (keys.includes("fec")) m.fec = fec;
+        if (keys.includes("faketcp")) m.faketcp = faketcp;
         break;
       }
       case "add_membership":
@@ -375,6 +427,38 @@ export function createMockApi() {
           affected.add(t!.node_id_peer1);
           affected.add(t!.node_id_peer2);
         }
+        break;
+      }
+      case "create_wireguard_tunnel": {
+        fields(b, ["action", "node_id_peer1", "node_id_peer2", "ipv6", "mtu", ...(Object.hasOwn(b, "force_duplicate") ? ["force_duplicate"] : [])]);
+        requireValue(b.force_duplicate === undefined || typeof b.force_duplicate === "boolean");
+        const first = node(b.node_id_peer1), second = node(b.node_id_peer2);
+        requireValue(first.id !== second.id && typeof b.ipv6 === "boolean" && uint(b.mtu) && b.mtu >= 1280 && b.mtu <= 9000);
+        const existing = !b.force_duplicate && inventory.tunnels.find(t => t.ipv6 === b.ipv6 && t.mtu === b.mtu &&
+          !t.intents.some(i => i.kind === "mesh" && inventory.meshes.some(owner => owner.id === i.mesh_id && owner.dedicated_wireguard)) &&
+          ((t.node_id_peer1 === first.id && t.node_id_peer2 === second.id) || (t.node_id_peer1 === second.id && t.node_id_peer2 === first.id)));
+        if (existing) {
+          if (!existing.intents.some(intent => intent.kind === "manual")) existing.intents.push({ kind: "manual", mesh_id: null });
+        } else {
+          const id = tunnelId++;
+          const octet = 2 * (id % 128);
+          const block = 1 + Math.floor(id / 128);
+          inventory.tunnels.push({ id, node_id_peer1: first.id, node_id_peer2: second.id, ipv6: b.ipv6 as boolean, mtu: b.mtu as number,
+            address_peer1: `169.254.${block}.${octet}`, address_peer2: `169.254.${block}.${octet + 1}`,
+            intents: [{ kind: "manual", mesh_id: null }] });
+        }
+        affected.add(first.id);
+        affected.add(second.id);
+        break;
+      }
+      case "delete_wireguard_tunnel": {
+        fields(b, ["action", "tunnel_id"]);
+        const t = inventory.tunnels.find(t => t.id === b.tunnel_id);
+        requireValue(t, 404, "Tunnel not found");
+        requireValue(!t!.intents.some(intent => intent.kind === "mesh"), 409, "WireGuard tunnel is owned by a mesh");
+        t!.intents = [];
+        affected.add(t!.node_id_peer1);
+        affected.add(t!.node_id_peer2);
         break;
       }
       case "remove_tunnel_intent": {

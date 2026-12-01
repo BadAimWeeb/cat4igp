@@ -1,5 +1,7 @@
 mod admin;
 mod tunnel;
+mod wireguard_ipv4;
+mod mesh_l2tp;
 mod refresh;
 
 #[cfg(test)]
@@ -192,14 +194,26 @@ fn control_response(
     };
     match request {
         cat4igp_shared::control::ControlRequest::Features(features) => {
-            let response = match crate::db::set_feature_support(conn, identity.node_id, features) {
-                Ok(()) => cat4igp_shared::control::ControlResponse::Features(cat4igp_shared::control::FeatureSupport::server()),
-                Err(error) => cat4igp_shared::control::ControlResponse::Rejected(error.to_string()),
-            };
-            (response, Vec::new())
+            match conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                crate::db::set_feature_support(conn, identity.node_id, features)?;
+                let mut snapshots = Vec::new();
+                let applied_at = chrono::Utc::now().naive_utc();
+                for node in crate::mesh_l2tp::reconcile(conn, Some(identity.node_id))? {
+                    let revision = crate::db::bump_control_revision_at(conn, node, applied_at)?;
+                    snapshots.push(crate::db::topology_snapshot(conn, node, revision)?);
+                }
+                Ok(snapshots)
+            }) {
+                Ok(snapshots) => (cat4igp_shared::control::ControlResponse::Features(cat4igp_shared::control::FeatureSupport::server()), snapshots),
+                Err(error) => (cat4igp_shared::control::ControlResponse::Rejected(error.to_string()), Vec::new()),
+            }
         }
         cat4igp_shared::control::ControlRequest::Snapshot => {
             let response = (|| {
+                use diesel::prelude::*;
+                use crate::schema::nodes::dsl::*;
+                diesel::update(nodes.find(identity.node_id))
+                    .set(last_seen.eq(chrono::Utc::now().naive_utc())).execute(conn)?;
                 if crate::db::feature_support(conn, identity.node_id)?.is_none() {
                     return Err(diesel::result::Error::DeserializationError(Box::new(std::io::Error::other("client feature support unknown"))));
                 }
@@ -241,6 +255,17 @@ fn control_response(
                 }),
                 Vec::new(),
             )
+        }
+        cat4igp_shared::control::ControlRequest::WireguardStats(stats) => {
+            use cat4igp_shared::control::{ControlResponse, WIREGUARD_STATS_BATCH};
+            if stats.len() > WIREGUARD_STATS_BATCH {
+                return (ControlResponse::Rejected("too many WireGuard samples".into()), Vec::new());
+            }
+            let response = match crate::db::record_wireguard_stats(conn, identity.node_id, &stats) {
+                Ok(()) => ControlResponse::Accepted,
+                Err(error) => ControlResponse::Rejected(error.to_string()),
+            };
+            (response, Vec::new())
         }
         cat4igp_shared::control::ControlRequest::TunnelAnswerEnvelope(envelope) => {
             let answer = match control_encryption_private_key().and_then(|private_key| {
@@ -614,6 +639,7 @@ async fn main() -> Result<(), String> {
         .map_err(|e| format!("Cannot open database: {e}"))?;
     db::configure_connection(&mut conn).map_err(|e| format!("Cannot configure database: {e}"))?;
     db::migrate(&mut conn, apply).map_err(|e| format!("Database migration failed: {e}"))?;
+    wireguard_ipv4::backfill(&mut conn).map_err(|e| format!("WireGuard address backfill failed: {e}"))?;
     drop(conn);
     if manual {
         return Ok(());

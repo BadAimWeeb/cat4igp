@@ -25,6 +25,7 @@ async fn control_cache_preserves_ports_before_topology_restore() {
         tunnels: vec![cat4igp_shared::control::WireguardTunnelInfo {
             tunnel_id: 1, peer_node_id: 2, public_key: String::new(),
             preferred_port: 0, remote_endpoint: None,
+            local_address: None,
             local_answered: WireguardAnswered::Answered,
             remote_response: WireguardAnswered::Answered,
             mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false,
@@ -220,6 +221,7 @@ async fn ipc_modify_config_updates_and_persists_hostnames() {
         peer_node_id: 2,
         public_key: String::new(),
         preferred_port: 0,
+        local_address: None,
         remote_endpoint: None,
         local_answered: WireguardAnswered::Unanswered,
         remote_response: WireguardAnswered::Unanswered,

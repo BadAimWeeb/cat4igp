@@ -95,14 +95,12 @@ export function Nodes({
 
 export function RenameNode({
   editing,
-  kind = "node",
   signedIn,
   disabled,
   close,
   rename,
 }: {
   editing?: { id: number; name: string };
-  kind?: "node" | "mesh";
   signedIn: boolean;
   disabled: boolean;
   close: () => void;
@@ -115,7 +113,7 @@ export function RenameNode({
       aria-labelledby="rename-title"
     >
       <DialogTitle id="rename-title">
-        Rename {kind} #{editing?.id}
+        Rename node #{editing?.id}
       </DialogTitle>
       <DialogContent>
         {editing && (
@@ -124,7 +122,7 @@ export function RenameNode({
               fullWidth
               margin="dense"
               autoFocus
-              label={`New name for ${kind} #${editing.id}`}
+              label={`New name for node #${editing.id}`}
               name="name"
               defaultValue={editing.name}
               required

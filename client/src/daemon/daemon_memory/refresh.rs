@@ -42,6 +42,18 @@ impl DaemonMemory {
         old.destroy_with_public_key(expected_local_public_key).await.map_err(|e| e.to_string())
     }
 
+    pub(in crate::daemon) async fn clear_untracked_refresh_address(&self, info: &WireguardTunnelInfo, alternate: bool, expected_local_public_key: &str) -> Result<(), String> {
+        let active = self.wireguard.lock().await;
+        let candidates = self.refresh_wireguard.lock().await;
+        if active.contains_key(&info.tunnel_id) || candidates.contains_key(&info.tunnel_id) { return Ok(()); }
+        let slot = WireguardTunnelC::gen_new_wg_tunnel(Arc::new(info.clone()), String::new(), None, 0, 0, alternate);
+        match slot.matches_public_key(expected_local_public_key).map_err(|e| e.to_string())? {
+            None => Ok(()),
+            Some(false) => Err(format!("refusing to clear addresses on {}: WireGuard identity mismatch", slot.get_interface_name())),
+            Some(true) => WireguardTunnelC::reconcile_interface_address(slot.get_interface_name(), None).await.map_err(|e| e.to_string()),
+        }
+    }
+
     pub async fn reserve_refresh_port(&self, id: i32, preferred: Option<u16>) -> Result<u16, String> {
         let mut ports = self.refresh_ports.lock().await;
         if let Some(&port) = ports.get(&id) {
@@ -99,6 +111,7 @@ impl DaemonMemory {
         }
         let port = *self.refresh_ports.lock().await.get(&info.tunnel_id).ok_or("refresh port not reserved")?;
         let mut candidate_info = info.clone();
+        candidate_info.local_address = None;
         candidate_info.public_key = remote_offer.public_key.clone();
         candidate_info.remote_endpoint = Some(remote_offer.endpoint.clone());
         let (mut candidate, _) = WireguardTunnelC::new_with_port(Arc::new(candidate_info), private_key.to_owned(), port, alternate).await.map_err(|e| e.to_string())?;
@@ -125,6 +138,10 @@ impl DaemonMemory {
             let mut candidates = self.refresh_wireguard.lock().await;
             #[cfg(target_os = "linux")]
             super::refresh_guard::ensure_removable(active.get(&id).ok_or("active WireGuard tunnel missing")?.get_os_tun().get_interface_name()).await?;
+            let desired = snapshot.tunnels.iter().find(|t| t.tunnel_id == id).and_then(|t| t.local_address);
+            let old = active.get(&id).ok_or("active WireGuard tunnel missing")?;
+            let candidate = candidates.get_mut(&id).ok_or("refresh candidate missing")?;
+            move_local_address(old, candidate, desired).await?;
             let candidate = candidates.remove(&id).ok_or("refresh candidate missing")?;
             let old = match active.insert(id, candidate) {
                 Some(old) => old,
@@ -154,6 +171,10 @@ impl DaemonMemory {
             let mut l2tp_v2 = self.l2tp_v2.lock().await;
             let mut active = self.wireguard.lock().await;
             let mut candidates = self.refresh_wireguard.lock().await;
+            let desired = snapshot.tunnels.iter().find(|t| t.tunnel_id == id).and_then(|t| t.local_address);
+            let current = active.get(&id).ok_or("active WireGuard tunnel missing")?;
+            let old = candidates.get_mut(&id).ok_or("previous WireGuard link missing during rollback")?;
+            move_local_address(current, old, desired).await?;
             let old = candidates.remove(&id).ok_or("previous WireGuard link missing during rollback")?;
             let current = match active.insert(id, old) {
                 Some(current) => current,
@@ -229,6 +250,18 @@ impl DaemonMemory {
         self.release_refresh_port(id).await;
         Ok(())
     }
+}
+
+async fn move_local_address(from: &WireguardTunnelC, to: &mut WireguardTunnelC, desired: Option<std::net::Ipv4Addr>) -> Result<(), String> {
+    if from.local_address().is_none() && to.local_address().is_none() && desired.is_none() { return Ok(()); }
+    from.reconcile_local_address(None).await.map_err(|e| e.to_string())?;
+    if let Err(error) = to.update_local_address(desired).await.map_err(|e| e.to_string()) {
+        return match from.reconcile_local_address(from.local_address()).await {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(format!("{error}; restoring WireGuard address: {rollback}")),
+        };
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -391,6 +424,7 @@ async fn failed_stale_cleanup_keeps_candidate_port_reserved() {
     let port = daemon.memory.reserve_refresh_port(1, None).await.unwrap();
     let info = WireguardTunnelInfo {
         tunnel_id: 1, peer_node_id: 2, public_key: String::new(), preferred_port: 0, remote_endpoint: None,
+        local_address: None,
         local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered,
         mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0,
         refresh_mode: RefreshMode::DualLink, refresh: cat4igp_shared::control::RefreshState { next_generation: 2, ..Default::default() },
@@ -443,6 +477,7 @@ async fn completed_refresh_updates_journal_verified_cache_without_releasing_live
         tunnels: vec![WireguardTunnelInfo {
             tunnel_id: 1, peer_node_id: 2, public_key: String::new(),
             preferred_port: 0, remote_endpoint: None,
+            local_address: None,
             local_answered: WireguardAnswered::Answered,
             remote_response: WireguardAnswered::Answered,
             mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false,
