@@ -161,19 +161,12 @@ impl DaemonMemory {
         for (&id, &port) in ports {
             let result = if let Some(existing) = reserved.get(&id) {
                 if *existing == port { Ok(()) } else { Err(format!("conflicting cached port for tunnel {id}")) }
+            } else if self.port_mgmt.restore(port) {
+                reserved.insert(id, port);
+                added.push((id, port));
+                Ok(())
             } else {
-                match self.port_mgmt.allocate(Some(port)) {
-                    Ok(allocated) if allocated == port => {
-                        reserved.insert(id, port);
-                        added.push((id, port));
-                        Ok(())
-                    }
-                    Ok(allocated) => {
-                        self.port_mgmt.release(allocated);
-                        Err(format!("cached port {port} unavailable for tunnel {id}"))
-                    }
-                    Err(error) => Err(error.to_string()),
-                }
+                Err(format!("cached port {port} unavailable for tunnel {id}: invalid or already reserved by cat4igp"))
             };
             if let Err(error) = result {
                 for (id, port) in added { reserved.remove(&id); self.port_mgmt.release(port); }
@@ -190,7 +183,7 @@ impl DaemonMemory {
         }
         let port = self
             .port_mgmt
-            .allocate(None)
+            .allocate()
             .map_err(|error| error.to_string())?;
         reserved.insert(tunnel_id, port);
         Ok(port)
@@ -315,4 +308,17 @@ async fn snapshot_reports_failures_across_l2tp_protocols() {
     };
     let error = DaemonMemory::new(config).apply_topology_snapshot(snapshot, "").await.unwrap_err();
     assert!(error.contains("L2TP 1:") && error.contains("L2TPv2 2:"), "{error}");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cached_and_refresh_ports_survive_range_change() {
+    let memory = DaemonMemory::new(ClientConfig::default());
+    memory.restore_ports(&[(1, 32000)].into_iter().collect()).await.unwrap();
+    assert_eq!(memory.reserve_tunnel_port(1).await.unwrap(), 32000);
+    assert!(memory.reserve_refresh_port(1, Some(32000)).await.is_err());
+    assert_eq!(memory.reserve_refresh_port(1, Some(32001)).await.unwrap(), 32001);
+    assert_eq!(memory.reserve_refresh_port(1, None).await.unwrap(), 32001);
+    let fresh = memory.reserve_tunnel_port(2).await.unwrap();
+    assert!((51820..51920).contains(&fresh));
 }

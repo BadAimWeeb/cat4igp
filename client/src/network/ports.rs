@@ -52,23 +52,24 @@ impl PortRange {
         }
     }
 
-    /// Request a specific port, or allocate an unused port in range if unavailable
-    pub fn allocate(&self, requested: Option<u16>) -> std::io::Result<u16> {
+    /// Restore an exact persisted assignment. Its socket may still belong to a
+    /// surviving tunnel, and the current range applies only to new assignments.
+    pub(crate) fn restore(&self, port: u16) -> bool {
+        port != 0 && self.allocated.lock().unwrap().insert(port)
+    }
+
+    pub fn allocate(&self) -> std::io::Result<u16> {
         let mut allocated = self.allocated.lock().unwrap();
-
-        if let Some(port) = requested {
-            if port >= self.start && port < self.end && !allocated.contains(&port) {
-                allocated.insert(port);
-                return Ok(port);
+        for port in self.start.max(1)..self.end {
+            if allocated.contains(&port) { continue; }
+            if UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).is_err() { continue; }
+            match UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, port)) {
+                Ok(_) => {},
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::AddrNotAvailable) => {},
+                Err(_) => continue,
             }
-        }
-
-        // Find an unused port in range
-        for port in self.start..self.end {
-            if !allocated.contains(&port) {
-                allocated.insert(port);
-                return Ok(port);
-            }
+            allocated.insert(port);
+            return Ok(port);
         }
 
         Err(std::io::Error::new(

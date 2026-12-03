@@ -59,11 +59,11 @@ impl DaemonMemory {
         if let Some(&port) = ports.get(&id) {
             return if preferred.is_none_or(|p| p == port) { Ok(port) } else { Err("conflicting refresh port".into()) };
         }
-        let port = self.port_mgmt.allocate(preferred).map_err(|e| e.to_string())?;
-        if preferred.is_some_and(|p| p != port) {
-            self.port_mgmt.release(port);
-            return Err("requested refresh port is unavailable".into());
-        }
+        let port = match preferred {
+            Some(port) if self.port_mgmt.restore(port) => port,
+            Some(port) => return Err(format!("requested refresh port {port} is unavailable: invalid or already reserved by cat4igp")),
+            None => self.port_mgmt.allocate().map_err(|e| e.to_string())?,
+        };
         ports.insert(id, port);
         Ok(port)
     }
