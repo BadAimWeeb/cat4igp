@@ -195,6 +195,11 @@ impl DaemonMemory {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn conflicts_with_wireguard_port(&self, port: u16) -> bool {
+        (self.l2tp_excluded_ports.0..self.l2tp_excluded_ports.1).contains(&port) || self.port_mgmt.is_reserved(port)
+    }
+
     pub async fn endpoint_changed(&self, tunnel_id: i32, endpoint: &str) -> bool {
         self.advertised_endpoints
             .lock()
@@ -313,12 +318,20 @@ async fn snapshot_reports_failures_across_l2tp_protocols() {
 #[cfg(test)]
 #[tokio::test]
 async fn cached_and_refresh_ports_survive_range_change() {
-    let memory = DaemonMemory::new(ClientConfig::default());
-    memory.restore_ports(&[(1, 32000)].into_iter().collect()).await.unwrap();
-    assert_eq!(memory.reserve_tunnel_port(1).await.unwrap(), 32000);
-    assert!(memory.reserve_refresh_port(1, Some(32000)).await.is_err());
-    assert_eq!(memory.reserve_refresh_port(1, Some(32001)).await.unwrap(), 32001);
-    assert_eq!(memory.reserve_refresh_port(1, None).await.unwrap(), 32001);
+    let mut config = ClientConfig::default();
+    config.port_range = crate::config::PortRange { min: 31000, max: 32000 };
+    let before = DaemonMemory::new(config.clone());
+    let old = before.reserve_tunnel_port(1).await.unwrap();
+    let pending = before.reserve_refresh_port(1, None).await.unwrap();
+    config.port_range = crate::config::PortRange { min: 32000, max: 33000 };
+    let memory = DaemonMemory::new(config);
+    memory.restore_ports(&before.cached_ports().await).await.unwrap();
+    assert_eq!(memory.reserve_tunnel_port(1).await.unwrap(), old);
+    assert!(memory.reserve_refresh_port(1, Some(old)).await.is_err());
+    assert_eq!(memory.reserve_refresh_port(1, Some(pending)).await.unwrap(), pending);
+    assert_eq!(memory.reserve_refresh_port(1, None).await.unwrap(), pending);
+    #[cfg(target_os = "linux")]
+    assert!(memory.conflicts_with_wireguard_port(old) && memory.conflicts_with_wireguard_port(pending));
     let fresh = memory.reserve_tunnel_port(2).await.unwrap();
-    assert!((51820..51920).contains(&fresh));
+    assert!((32000..33000).contains(&fresh));
 }

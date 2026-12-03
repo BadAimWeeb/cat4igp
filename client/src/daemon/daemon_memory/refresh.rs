@@ -333,8 +333,9 @@ async fn cancelled_rollback_does_not_swap_underlay_before_invalidation() {
 #[tokio::test]
 async fn cancelled_finish_keeps_refresh_port_for_retry() {
     let memory = DaemonMemory::new(crate::config::ClientConfig::default());
-    let old_port = memory.reserve_tunnel_port(1).await.unwrap();
-    let new_port = memory.reserve_refresh_port(1, None).await.unwrap();
+    let (old_port, new_port) = (32000, 32001);
+    memory.restore_ports(&[(1, old_port)].into_iter().collect()).await.unwrap();
+    memory.reserve_refresh_port(1, Some(new_port)).await.unwrap();
     memory.refresh_switched.lock().await.insert(1);
 
     let reserved = memory.reserved_ports.lock().await;
@@ -350,7 +351,7 @@ async fn cancelled_finish_keeps_refresh_port_for_retry() {
     assert!(memory.refresh_is_switched(1).await);
     memory.finish_refresh(1).await.unwrap();
     assert_eq!(memory.reserve_tunnel_port(1).await.unwrap(), new_port);
-    assert_eq!(memory.reserve_tunnel_port(2).await.unwrap(), old_port);
+    assert_eq!(memory.reserve_refresh_port(2, Some(old_port)).await.unwrap(), old_port);
 }
 
 #[cfg(unix)]
@@ -397,6 +398,7 @@ async fn failed_stale_cleanup_keeps_candidate_port_reserved() {
     use std::os::unix::fs::OpenOptionsExt;
 
     let dir = tempfile::tempdir().unwrap();
+    let port = 32000;
     let mut client = ClientConfig { data_dir: dir.path().to_owned(), daemon_socket: dir.path().join("daemon.sock"), ..Default::default() };
     client.tunnel_protocols.wireguard = true;
     let mut config = ServerConfig::new(String::new(), String::new());
@@ -410,7 +412,7 @@ async fn failed_stale_cleanup_keeps_candidate_port_reserved() {
         "controller_peer_id": config.controller_peer_id, "controller_signing_key": config.controller_signing_key,
         "controller_encryption_key": config.controller_encryption_key,
         "records": { "1": { "candidate": {
-            "generation": 1, "slot": 1, "private_key": key.to_base64(), "port": client.port_range.min,
+            "generation": 1, "slot": 1, "private_key": key.to_base64(), "port": port,
             "offer": { "public_key": key.get_public().to_base64(), "endpoint": "127.0.0.1:12345" },
             "previous_public_key": key.get_public().to_base64(), "created_at": 1
         }, "next_attempt": 0, "last_attempt": 0 } }
@@ -421,7 +423,7 @@ async fn failed_stale_cleanup_keeps_candidate_port_reserved() {
     std::io::Write::write_all(&mut file, &bytes).unwrap();
     let daemon = Daemon::new(client).await.unwrap();
     *daemon.server_features.write().unwrap() = Some(FeatureSupport { wireguard: true, refresh_dual_link: true, ..Default::default() });
-    let port = daemon.memory.reserve_refresh_port(1, None).await.unwrap();
+    daemon.memory.reserve_refresh_port(1, Some(port)).await.unwrap();
     let info = WireguardTunnelInfo {
         tunnel_id: 1, peer_node_id: 2, public_key: String::new(), preferred_port: 0, remote_endpoint: None,
         local_address: None,
@@ -486,10 +488,10 @@ async fn completed_refresh_updates_journal_verified_cache_without_releasing_live
         }],
         l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None,
     };
-    let old_port = daemon.memory.reserve_tunnel_port(1).await.unwrap();
+    let (old_port, new_port) = (32000, 32001);
+    daemon.memory.restore_ports(&[(1, old_port)].into_iter().collect()).await.unwrap();
     daemon.cache_topology(&mut config, &snapshot).await.unwrap();
-    let new_port = daemon.memory.reserve_refresh_port(1, None).await.unwrap();
-    assert_ne!(old_port, new_port);
+    daemon.memory.reserve_refresh_port(1, Some(new_port)).await.unwrap();
     snapshot.revision += 1;
     snapshot.tunnels[0].refresh.active_generation = 1;
     snapshot.tunnels[0].refresh.active_slot = 1;
@@ -519,7 +521,7 @@ async fn completed_refresh_updates_journal_verified_cache_without_releasing_live
     // Finalize the reservation handoff after the retired link is gone.
     daemon.memory.refresh_switched.lock().await.insert(1);
     daemon.memory.finish_refresh(1).await.unwrap();
-    assert_eq!(daemon.memory.reserve_tunnel_port(2).await.unwrap(), old_port);
+    daemon.memory.restore_ports(&[(2, old_port)].into_iter().collect()).await.unwrap();
 
     daemon.cache_topology(&mut config, &snapshot).await.unwrap();
     assert_eq!(topology_cache::load(directory.path(), &config).unwrap().1[&1], new_port);

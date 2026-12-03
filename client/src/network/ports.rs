@@ -35,6 +35,22 @@ pub async fn punch_udp(port: u16, peer: std::net::SocketAddr) -> std::io::Result
     Ok(())
 }
 
+fn ipv6_unavailable(error: &std::io::Error) -> bool {
+    if matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::AddrNotAvailable) {
+        return true;
+    }
+    // Rust may report these socket-creation errors as Uncategorized.
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10043 | 10047)) { // WSAEPROTONOSUPPORT, WSAEAFNOSUPPORT
+        return true;
+    }
+    false
+}
+
 /// Manages port allocation within a specified range
 #[derive(Clone)]
 pub struct PortRange {
@@ -59,13 +75,17 @@ impl PortRange {
     }
 
     pub fn allocate(&self) -> std::io::Result<u16> {
+        self.allocate_with(|address| UdpSocket::bind(address).map(drop))
+    }
+
+    fn allocate_with(&self, mut bind: impl FnMut(std::net::SocketAddr) -> std::io::Result<()>) -> std::io::Result<u16> {
         let mut allocated = self.allocated.lock().unwrap();
         for port in self.start.max(1)..self.end {
             if allocated.contains(&port) { continue; }
-            if UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).is_err() { continue; }
-            match UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, port)) {
+            if bind((std::net::Ipv4Addr::UNSPECIFIED, port).into()).is_err() { continue; }
+            match bind((std::net::Ipv6Addr::UNSPECIFIED, port).into()) {
                 Ok(_) => {},
-                Err(error) if matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::AddrNotAvailable) => {},
+                Err(error) if ipv6_unavailable(&error) => {},
                 Err(_) => continue,
             }
             allocated.insert(port);
@@ -74,8 +94,13 @@ impl PortRange {
 
         Err(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
-            "No available ports in range",
+            "No free UDP ports in the configured port_range",
         ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_reserved(&self, port: u16) -> bool {
+        self.allocated.lock().unwrap().contains(&port)
     }
 
     /// Release an allocated port

@@ -204,8 +204,8 @@ impl DaemonMemory {
             let result: Result<(), String> = async {
             if !self.l2tp_enabled { return Err("L2TP disabled in client configuration".into()); }
             if info.security_mode == "pure" && !self.allow_insecure_l2tp { return Err("unencrypted L2TP requires allow_insecure_l2tp = true".into()); }
-            if (self.l2tp_excluded_ports.0..self.l2tp_excluded_ports.1).contains(&info.local_port) {
-                return Err(format!("L2TP {} port {} conflicts with WireGuard port_range", info.tunnel_id, info.local_port));
+            if self.conflicts_with_wireguard_port(info.local_port) {
+                return Err(format!("L2TP {} port {} conflicts with a WireGuard reservation or port_range", info.tunnel_id, info.local_port));
             }
             let local_ip: IpAddr = info.local_endpoint.parse().map_err(|_| "invalid L2TP local address")?;
             let remote_ip: IpAddr = info.remote_endpoint.parse().map_err(|_| "invalid L2TP remote address")?;
