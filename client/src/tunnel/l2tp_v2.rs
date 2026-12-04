@@ -102,10 +102,14 @@ fn configuration(parent: &Path, interface: &str, info: &L2tpV2TunnelInfo, usersp
     Ok(dir)
 }
 
+fn proc_entry_gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 fn process_status(path: &Path) -> io::Result<Option<(libc::pid_t, bool)>> {
     let stat = match fs::read_to_string(path) {
         Ok(stat) => stat,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if proc_entry_gone(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     // comm may contain whitespace and parentheses; the remaining fields cannot.
@@ -126,11 +130,16 @@ fn group_has_running_members(group: libc::pid_t) -> io::Result<bool> {
         // A zombie thread-group leader can still have live threads holding PPP FDs.
         let tasks = match fs::read_dir(path.join("task")) {
             Ok(tasks) => tasks,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if proc_entry_gone(&error) => continue,
             Err(error) => return Err(error),
         };
         for task in tasks {
-            if process_status(&task?.path().join("stat"))?.is_some_and(|(_, running)| running) { return Ok(true); }
+            let task = match task {
+                Ok(task) => task,
+                Err(error) if proc_entry_gone(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            if process_status(&task.path().join("stat"))?.is_some_and(|(_, running)| running) { return Ok(true); }
         }
     }
     Ok(false)

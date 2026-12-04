@@ -516,7 +516,7 @@ try {
       const empty = document.querySelector('[role=tabpanel] .empty');
       const style = getComputedStyle(empty);
       return empty.previousElementSibling.matches('.MuiTableContainer-root') &&
-        empty.offsetTop === empty.previousElementSibling.offsetTop + empty.previousElementSibling.offsetHeight &&
+        Math.abs(empty.getBoundingClientRect().top - empty.previousElementSibling.getBoundingClientRect().bottom) <= 1 &&
         style.textAlign === 'center' && style.paddingTop === '32px' && style.marginTop === '0px';
     })()`), true, `${protocol} uses the shared empty-state layout`);
   };
