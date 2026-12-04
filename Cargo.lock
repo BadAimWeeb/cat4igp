@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "cat4igp-client"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base32",
  "blake2",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "cat4igp-server"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "axum",
