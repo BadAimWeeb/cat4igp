@@ -18,6 +18,20 @@ fn test_default_config() {
 }
 
 #[test]
+fn tcp_port_range_inherits_custom_udp_range_and_can_override_it() {
+    let legacy = include_str!("../../../packaging/client.toml").replace("min = 51820", "min = 41000").replace("max = 52000", "max = 41100");
+    let config: ClientConfig = toml::from_str(&legacy).unwrap();
+    assert_eq!(config.tcp_port_range, TcpPortRange { min: 41000, max: 41100 });
+    let config: ClientConfig = toml::from_str(&format!("{legacy}\n[tcp_port_range]\nmin = 65535\nmax = 65536\n")).unwrap();
+    assert_eq!((config.port_range.min, config.port_range.max), (41000, 41100));
+    assert!(config.tcp_port_range.contains(65535));
+    assert_eq!(ClientConfig::from_json(&config.to_json().unwrap()).unwrap().tcp_port_range, config.tcp_port_range);
+    for (min, max) in [(0, 10), (1234, 1234), (1234, 1233), (65535, 65537)] {
+        assert!(toml::from_str::<ClientConfig>(&format!("{legacy}\n[tcp_port_range]\nmin = {min}\nmax = {max}\n")).is_err());
+    }
+}
+
+#[test]
 fn l2tp_requires_explicit_opt_in() {
     let default = ClientConfig::default();
     assert!(!default.tunnel_protocols.l2tp);
@@ -87,4 +101,19 @@ fn registration_material_is_not_client_configuration() {
     }
     let unknown = format!("future_setting = true\n{toml}");
     assert!(toml::from_str::<ClientConfig>(&unknown).is_ok());
+}
+
+#[test]
+fn openvpn_identity_paths_are_optional_only_as_a_pair() {
+    let source = toml::to_string(&ClientConfig::default()).unwrap();
+    assert!(toml::from_str::<ClientConfig>(&source).unwrap().openvpn.is_none());
+    let source = format!("{source}\n[openvpn]\n");
+    let automatic = toml::from_str::<ClientConfig>(&source).unwrap().openvpn.unwrap();
+    assert_eq!((automatic.certificate, automatic.private_key), (None, None));
+    for partial in ["certificate = '/tmp/cert.pem'", "private_key = '/tmp/key.pem'"] {
+        assert!(toml::from_str::<ClientConfig>(&format!("{source}{partial}")).is_err());
+    }
+    let manual = toml::from_str::<ClientConfig>(&format!("{source}certificate = '/tmp/cert.pem'\nprivate_key = '/tmp/key.pem'")).unwrap().openvpn.unwrap();
+    assert_eq!(manual.certificate.as_deref(), Some(Path::new("/tmp/cert.pem")));
+    assert_eq!(manual.private_key.as_deref(), Some(Path::new("/tmp/key.pem")));
 }

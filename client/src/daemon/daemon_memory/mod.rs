@@ -18,6 +18,8 @@ mod l2tp;
 mod l2tp_v2;
 #[cfg(target_os = "linux")]
 pub(crate) mod l2tp_v2_policy;
+#[cfg(target_os = "linux")]
+mod openvpn;
 #[cfg(all(test, target_os = "linux"))]
 mod refresh_integration_test;
 #[cfg(all(test, target_os = "linux"))]
@@ -37,6 +39,18 @@ pub struct DaemonMemory {
     l2tp: Arc<Mutex<HashMap<i32, l2tp::ActiveL2tp>>>,
     #[cfg(target_os = "linux")]
     l2tp_v2: Arc<Mutex<HashMap<i32, l2tp_v2::ActiveL2tpV2>>>,
+    #[cfg(target_os = "linux")]
+    openvpn: Arc<Mutex<HashMap<i32, openvpn::ActiveOpenvpn>>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    openvpn_config: Option<crate::config::OpenvpnConfig>,
+    #[cfg(target_os = "linux")]
+    openvpn_data_dir: std::path::PathBuf,
+    #[cfg(target_os = "linux")]
+    openvpn_capability: Arc<std::sync::OnceLock<Result<crate::tunnel::openvpn::Capability, String>>>,
+    #[cfg(target_os = "linux")]
+    openvpn_tcp_port_range: crate::config::TcpPortRange,
+    #[cfg(target_os = "linux")]
+    openvpn_port_offers: Arc<Mutex<openvpn::PortOfferState>>,
     wireguard_enabled: bool,
     l2tp_enabled: bool,
     l2tp_v2_userspace: bool,
@@ -54,10 +68,21 @@ impl DaemonMemory {
         let mut errors = Vec::new();
         if let Err(error) = self.cleanup_l2tp_v2().await { errors.push(error); }
         if let Err(error) = self.remove_stale_l2tp(&cat4igp_shared::control::TopologySnapshot {
-            node_id: 0, revision: 0, tunnels: Vec::new(), l2tp_tunnels: Vec::new(), l2tp_v2_tunnels: Vec::new(), l2tp_availability: None,
+            node_id: 0, revision: 0, tunnels: Vec::new(), l2tp_tunnels: Vec::new(), l2tp_v2_tunnels: Vec::new(), l2tp_availability: None, openvpn_tunnels: Vec::new(),
         }).await { errors.push(error); }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
+
+    /// The public pin only when this node can act on OpenVPN topology.
+    pub(super) fn openvpn_fingerprint(&self) -> Option<cat4igp_shared::control::OpenvpnFingerprint> {
+        #[cfg(target_os = "linux")]
+        return self.openvpn_support().ok().map(|(_, material)| material.pin);
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn cleanup_openvpn_tunnels(&self) -> Result<(), String> { self.cleanup_openvpn().await }
 
     pub fn new(client_config: ClientConfig) -> Self {
         Self {
@@ -71,6 +96,17 @@ impl DaemonMemory {
             l2tp: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(target_os = "linux")]
             l2tp_v2: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(target_os = "linux")]
+            openvpn: Arc::new(Mutex::new(HashMap::new())),
+            openvpn_config: client_config.openvpn.clone(),
+            #[cfg(target_os = "linux")]
+            openvpn_data_dir: client_config.data_dir,
+            #[cfg(target_os = "linux")]
+            openvpn_capability: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(target_os = "linux")]
+            openvpn_tcp_port_range: client_config.tcp_port_range,
+            #[cfg(target_os = "linux")]
+            openvpn_port_offers: Arc::new(Mutex::new(openvpn::PortOfferState::default())),
             wireguard_enabled: client_config.tunnel_protocols.wireguard,
             l2tp_enabled: client_config.tunnel_protocols.l2tp,
             l2tp_v2_userspace: client_config.l2tp_v2_userspace,
@@ -100,6 +136,7 @@ impl DaemonMemory {
         {
             if let Err(error) = self.remove_stale_l2tp(&snapshot).await { errors.push(error); }
             if let Err(error) = self.remove_stale_l2tp_v2(&snapshot).await { errors.push(error); }
+            if let Err(error) = self.remove_stale_openvpn(&snapshot).await { errors.push(error); }
             let mut blocked = self.l2tp_cleanup_pending_underlays().await;
             blocked.extend(self.pending_l2tp_v2_underlays().await);
             let (result, failed) = self.reconcile_wireguard_tunnels_excluding(&snapshot, local_private_key, &blocked).await;
@@ -107,6 +144,7 @@ impl DaemonMemory {
             blocked.extend(failed);
             if let Err(error) = self.reconcile_l2tp_excluding(&snapshot, &blocked).await { errors.push(error); }
             if let Err(error) = self.reconcile_l2tp_v2_excluding(&snapshot, &blocked).await { errors.push(error); }
+            if let Err(error) = self.reconcile_openvpn(&snapshot).await { errors.push(error); }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -114,6 +152,7 @@ impl DaemonMemory {
             if !snapshot.l2tp_tunnels.is_empty() || !snapshot.l2tp_v2_tunnels.is_empty() {
                 errors.push("L2TP requires Linux".into());
             }
+            if !snapshot.openvpn_tunnels.is_empty() { errors.push("OpenVPN requires Linux".into()); }
         }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
@@ -230,7 +269,7 @@ async fn empty_snapshot_releases_inactive_reservations() {
                 tunnels: vec![],
                 l2tp_tunnels: vec![],
                 l2tp_v2_tunnels: vec![],
-                l2tp_availability: None,
+                l2tp_availability: None, openvpn_tunnels: Vec::new(),
             },
             "",
         )
@@ -263,7 +302,7 @@ async fn two_port_exhaustion_preserves_active_tunnels_and_converges_after_remova
     };
     let snapshot = |ids: &[i32]| TopologySnapshot {
         node_id: 1, revision: 1, tunnels: ids.iter().map(|&id| info(id)).collect(),
-        l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None,
+        l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new(),
     };
     memory.apply_topology_snapshot(snapshot(&[1, 2]), &private).await.unwrap();
     assert_eq!(clone.wireguard_len().await, 2);
@@ -298,7 +337,7 @@ async fn snapshot_reports_failures_across_l2tp_protocols() {
     let mut config = ClientConfig::default();
     config.tunnel_protocols.l2tp = true;
     let snapshot = TopologySnapshot {
-        node_id: 1, revision: 1, tunnels: vec![], l2tp_availability: None,
+        node_id: 1, revision: 1, tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new(),
         l2tp_tunnels: vec![L2tpTunnelInfo {
             tunnel_id: 1, peer_node_id: 2, local_endpoint: "192.0.2.1".into(), remote_endpoint: "192.0.2.2".into(),
             local_port: 1701, remote_port: 1701, local_session_id: 1, remote_session_id: 2,

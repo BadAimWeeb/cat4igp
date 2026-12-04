@@ -1,13 +1,19 @@
 use diesel::{prelude::*, sql_types::{BigInt, Integer, Text}};
 use rand08::{Rng, RngCore, rngs::OsRng};
-use std::{collections::{BTreeSet, HashMap, HashSet}, net::Ipv4Addr};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub(crate) fn set_policy(conn: &mut SqliteConnection, mesh: i32, enabled: [bool; 2], mtus: [Option<i32>; 2]) -> QueryResult<()> {
-    for (index, enabled) in enabled.into_iter().enumerate() {
-        if enabled {
-            diesel::sql_query("INSERT INTO mesh_l2tp_policy(mesh_id,version,mtu) VALUES (?, ?, ?)")
-                .bind::<Integer, _>(mesh).bind::<Integer, _>(index as i32 + 2)
-                .bind::<diesel::sql_types::Nullable<Integer>, _>(mtus[index]).execute(conn)?;
+type MeshPolicy = [Option<Option<i32>>; 2]; // Disabled, automatic MTU, or explicit MTU.
+
+pub(crate) fn set_policy(conn: &mut SqliteConnection, mesh: i32, policy: MeshPolicy) -> QueryResult<()> {
+    for (index, mtu) in policy.into_iter().enumerate() {
+        let version = index as i32 + 2;
+        if let Some(mtu) = mtu {
+            diesel::sql_query("INSERT INTO mesh_l2tp_policy(mesh_id,version,mtu) VALUES (?,?,?) ON CONFLICT(mesh_id,version) DO UPDATE SET mtu=excluded.mtu")
+                .bind::<Integer, _>(mesh).bind::<Integer, _>(version)
+                .bind::<diesel::sql_types::Nullable<Integer>, _>(mtu).execute(conn)?;
+        } else {
+            diesel::sql_query("DELETE FROM mesh_l2tp_policy WHERE mesh_id=? AND version=?")
+                .bind::<Integer, _>(mesh).bind::<Integer, _>(version).execute(conn)?;
         }
     }
     Ok(())
@@ -18,6 +24,15 @@ struct Policy {
     #[diesel(sql_type = Integer)] mesh_id: i32,
     #[diesel(sql_type = Integer)] version: i32,
     #[diesel(sql_type = diesel::sql_types::Nullable<Integer>)] mtu: Option<i32>,
+}
+
+pub(crate) fn policy(conn: &mut SqliteConnection, mesh: i32) -> QueryResult<MeshPolicy> {
+    let mut policy = [None; 2];
+    for row in diesel::sql_query("SELECT mesh_id,version,mtu FROM mesh_l2tp_policy WHERE mesh_id=?")
+        .bind::<Integer, _>(mesh).load::<Policy>(conn)? {
+        policy[(row.version - 2) as usize] = Some(row.mtu);
+    }
+    Ok(policy)
 }
 
 pub(crate) fn policies(conn: &mut SqliteConnection) -> QueryResult<HashMap<i32, [Option<Option<i32>>; 2]>> {
@@ -73,9 +88,11 @@ pub(crate) fn reconcile(conn: &mut SqliteConnection, node: Option<i32>) -> Query
         FROM mesh_l2tp_links l JOIN wireguard_tunnels w ON w.id=l.parent_id \
         WHERE (?1 IS NULL OR w.node_id_peer1=?1 OR w.node_id_peer2=?1) AND NOT EXISTS (\
             SELECT 1 FROM tunnel_intents i JOIN mesh_l2tp_policy p ON p.mesh_id=i.mesh_id \
+            JOIN mesh_groups m ON m.id=p.mesh_id \
             JOIN mesh_group_memberships a ON a.mesh_group_id=p.mesh_id AND a.node_id=w.node_id_peer1 \
             JOIN mesh_group_memberships b ON b.mesh_group_id=p.mesh_id AND b.node_id=w.node_id_peer2 \
-            WHERE i.kind='mesh' AND i.tunnel_id=l.parent_id AND p.version=l.version)")
+            WHERE i.kind='mesh' AND i.tunnel_id=l.parent_id AND p.version=l.version \
+              AND (m.topology='full' OR a.mesh_group<>b.mesh_group))")
         .bind::<Nullable<Integer>, _>(node).load::<Link>(conn)?;
     for row in obsolete {
         if let Some(id) = row.tunnel_id { delete(conn, id, row.version)?; }
@@ -84,11 +101,13 @@ pub(crate) fn reconcile(conn: &mut SqliteConnection, node: Option<i32>) -> Query
     let desired = diesel::sql_query("SELECT w.id AS parent_id,p.version,w.node_id_peer1,w.node_id_peer2,\
         MIN(COALESCE(p.mtu, CASE p.version WHEN 2 THEN max(w.mtu-40,1280) ELSE w.mtu-64 END)) AS mtu,l.tunnel_id \
         FROM mesh_l2tp_policy p JOIN tunnel_intents i ON i.kind='mesh' AND i.mesh_id=p.mesh_id \
+        JOIN mesh_groups m ON m.id=p.mesh_id \
         JOIN wireguard_tunnels w ON w.id=i.tunnel_id \
         JOIN mesh_group_memberships a ON a.mesh_group_id=p.mesh_id AND a.node_id=w.node_id_peer1 \
         JOIN mesh_group_memberships b ON b.mesh_group_id=p.mesh_id AND b.node_id=w.node_id_peer2 \
         LEFT JOIN mesh_l2tp_links l ON l.parent_id=w.id AND l.version=p.version \
-        WHERE ?1 IS NULL OR w.node_id_peer1=?1 OR w.node_id_peer2=?1 GROUP BY w.id,p.version ORDER BY w.id,p.version")
+        WHERE (m.topology='full' OR a.mesh_group<>b.mesh_group) \
+          AND (?1 IS NULL OR w.node_id_peer1=?1 OR w.node_id_peer2=?1) GROUP BY w.id,p.version ORDER BY w.id,p.version")
         .bind::<Nullable<Integer>, _>(node).load::<Link>(conn)?;
     let mut features = HashMap::new();
     let mut resources = None;
@@ -119,19 +138,17 @@ pub(crate) fn reconcile(conn: &mut SqliteConnection, node: Option<i32>) -> Query
     Ok(affected)
 }
 
-#[derive(Default)]
 struct Resources {
     sessions: HashSet<u32>,
     ports: HashSet<(i32, i32)>,
-    ppp: HashSet<Ipv4Addr>,
+    addresses: crate::wireguard_ipv4::LinkPool,
 }
 
 impl Resources {
     fn load(conn: &mut SqliteConnection) -> QueryResult<Self> {
-        let mut used = Self::default();
+        let mut used = Self { sessions: HashSet::new(), ports: HashSet::new(), addresses: crate::wireguard_ipv4::LinkPool::load(conn)? };
         for row in crate::db::l2tp_v2_rows(conn)? {
             used.ports.extend([(row.node_id_peer1,row.udp_port_peer1),(row.node_id_peer2,row.udp_port_peer2)]);
-            used.ppp.extend([row.address_peer1, row.address_peer2].iter().filter_map(|s| s.parse::<Ipv4Addr>().ok()));
         }
         for row in crate::db::all_l2tp_rows(conn)? {
             used.ports.extend([(row.node_id_peer1,row.udp_port_peer1),(row.node_id_peer2,row.udp_port_peer2)]);
@@ -149,17 +166,7 @@ impl Resources {
     }
 
     fn ppp_pair(&mut self) -> QueryResult<[String; 2]> {
-        // Use shared address space, separate from the WireGuard link-local underlay.
-        const COUNT: u32 = 1 << 21;
-        let start = OsRng.gen_range(0..COUNT);
-        for n in 0..COUNT {
-            let first = u32::from(Ipv4Addr::new(100,64,0,0)) + 2 * ((n+start)%COUNT);
-            let pair = [Ipv4Addr::from(first),Ipv4Addr::from(first+1)];
-            if pair.iter().any(|addr| self.ppp.contains(addr)) { continue; }
-            self.ppp.extend(pair);
-            return Ok(pair.map(|addr| addr.to_string()));
-        }
-        Err(diesel::result::Error::RollbackTransaction)
+        self.addresses.take(0).map(|pair| pair.map(|addr| addr.to_string())).ok_or(diesel::result::Error::RollbackTransaction)
     }
 }
 
@@ -178,7 +185,7 @@ fn random_hex<const N: usize>() -> String {
 fn create(conn: &mut SqliteConnection, row: &Link, mtu: i32, resources: &mut Resources) -> QueryResult<()> {
     let id = crate::db::next_management_id(conn, "tunnel")?;
     let [a,b] = [row.node_id_peer1,row.node_id_peer2];
-    let [local,remote] = crate::wireguard_ipv4::ensure(conn, row.parent_id)?.map(|addr| addr.to_string());
+    let [local,remote] = crate::wireguard_ipv4::ensure_from_pool(conn, row.parent_id, &mut resources.addresses)?.map(|addr| addr.to_string());
     let [port_a,port_b] = [resources.port(a)?,resources.port(b)?];
     if row.version == 2 {
         let [ppp_a,ppp_b] = resources.ppp_pair()?;
@@ -227,13 +234,17 @@ mod tests {
             fec: false, faketcp: false, wireguard_family: None, auto_l2tp_v2: true, auto_l2tp_v3: true,
             auto_l2tp_v2_mtu: Some(1320), auto_l2tp_v3_mtu: Some(1100),
             dedicated_wireguard: false,
+            topology: Default::default(),
+            auto_openvpn: false,
+            openvpn_family: None,
+            openvpn_mtu: None,
         };
         assert!(command(&mut conn, "invalid", create(false)).is_err());
         for mesh in [1, 2] {
             assert!(command(&mut conn, &format!("mesh{mesh}"), create(true)).is_ok());
             for node in [1, 2] {
                 let key = format!("join{mesh}-{node}");
-                let add = Action::AddMembership { mesh_id: mesh, node_id: node };
+                let add = Action::AddMembership { mesh_id: mesh, node_id: node, group: None };
                 assert_eq!(command(&mut conn, &key, add.clone()), command(&mut conn, &key, add));
             }
         }
@@ -263,7 +274,10 @@ mod tests {
             assert_eq!(v3.security_mode, "wireguard");
             assert_eq!(v2.secret.len(), 64);
             assert_eq!((v3.cookie_peer1.len(), v3.cookie_peer2.len()), (16, 16));
-            for address in [&v2.address_peer1, &v2.address_peer2] { assert!(ppp.insert(address)); }
+            for address in [&v2.address_peer1, &v2.address_peer2] {
+                assert!(address.parse::<std::net::Ipv4Addr>().unwrap().is_link_local());
+                assert!(address != &a && address != &b && ppp.insert(address));
+            }
             for pair in [(1,v2.udp_port_peer1),(2,v2.udp_port_peer2),(1,v3.udp_port_peer1),(2,v3.udp_port_peer2)] {
                 assert!(ports.insert(pair));
             }
@@ -278,7 +292,7 @@ mod tests {
         assert_eq!(receipt["affected_nodes"], serde_json::json!([1, 2]));
         assert_eq!(command(&mut conn, "dedicate", toggle(1, true)), dedicated);
         assert!(command(&mut conn, "already-dedicated", toggle(1, true)).is_ok());
-        assert!(command(&mut conn, "already-member", Action::AddMembership { mesh_id: 1, node_id: 2 }).is_ok());
+        assert!(command(&mut conn, "already-member", Action::AddMembership { mesh_id: 1, node_id: 2, group: None }).is_ok());
         let split = inventory(&mut conn);
         assert_eq!(split["meshes"][0]["dedicated_wireguard"], true);
         let links = split["tunnels"].as_array().unwrap();

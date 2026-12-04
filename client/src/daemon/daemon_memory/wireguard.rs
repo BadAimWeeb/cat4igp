@@ -972,7 +972,7 @@ fn isolation_info(id: i32) -> WireguardTunnelInfo {
 
 #[cfg(test)]
 fn isolation_snapshot(tunnels: Vec<WireguardTunnelInfo>) -> TopologySnapshot {
-    TopologySnapshot { node_id: 1, revision: 1, tunnels, l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None }
+    TopologySnapshot { node_id: 1, revision: 1, tunnels, l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() }
 }
 
 #[tokio::test]

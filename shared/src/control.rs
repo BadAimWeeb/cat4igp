@@ -9,6 +9,23 @@ use rand08::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+mod openvpn;
+pub use openvpn::{OpenvpnDevice, OpenvpnEndpoint, OpenvpnFingerprint, OpenvpnTransport, OpenvpnTunnelInfo, OPENVPN_DEFAULT_MTU, OPENVPN_MTU_RANGE};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OpenvpnReachableAddress {
+    pub ip: std::net::IpAddr,
+    pub configured: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OpenvpnReachability {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<OpenvpnReachableAddress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<OpenvpnReachableAddress>,
+}
+
 pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
 /// Supported provisioning features. Missing fields are unsupported, never inferred.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -25,12 +42,33 @@ pub struct FeatureSupport {
     pub refresh_dual_link: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wireguard_stats: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openvpn: Option<OpenvpnSupport>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub openvpn_dns: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openvpn_reachability: Option<OpenvpnReachability>,
+}
+
+/// One OpenVPN capability: the controller can provision it, or a client can
+/// operate it with this public certificate fingerprint.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OpenvpnSupport {
+    Controller,
+    Client { fingerprint: OpenvpnFingerprint },
 }
 
 impl FeatureSupport {
+    pub fn openvpn_fingerprint(self) -> Option<OpenvpnFingerprint> {
+        match self.openvpn {
+            Some(OpenvpnSupport::Client { fingerprint }) => Some(fingerprint),
+            _ => None,
+        }
+    }
     /// Features understood by the controller, independently of client backends.
     pub fn server() -> Self {
-        Self { wireguard: true, l2tp_v2: true, l2tp_v3: true, faketcp: true, fec: true, refresh_proxy: true, refresh_dual_link: true, wireguard_stats: true }
+        Self { wireguard: true, l2tp_v2: true, l2tp_v3: true, faketcp: true, fec: true, refresh_proxy: true, refresh_dual_link: true, wireguard_stats: true, openvpn: Some(OpenvpnSupport::Controller), openvpn_dns: true, openvpn_reachability: None }
     }
 
     pub fn supports(&self, required: Self) -> bool {
@@ -38,6 +76,7 @@ impl FeatureSupport {
             && (!required.l2tp_v3 || self.l2tp_v3) && (!required.faketcp || self.faketcp)
             && (!required.fec || self.fec) && (!required.refresh_proxy || self.refresh_proxy)
             && (!required.refresh_dual_link || self.refresh_dual_link)
+            && (required.openvpn.is_none() || self.openvpn.is_some())
     }
 }
 
@@ -501,6 +540,8 @@ pub struct TopologySnapshot {
     pub l2tp_v2_tunnels: Vec<L2tpV2TunnelInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l2tp_availability: Option<L2tpAvailability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openvpn_tunnels: Vec<OpenvpnTunnelInfo>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -634,10 +675,74 @@ pub struct WireguardStats {
 
 pub const WIREGUARD_STATS_BATCH: usize = 128;
 
+pub const OPENVPN_LISTENER_PORT_LIMIT: usize = 32;
+pub const OPENVPN_STUN_CANDIDATE_LIMIT: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OpenvpnTcpCandidate {
+    pub local_port: u16,
+    pub endpoint: std::net::SocketAddr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OpenvpnTcpFailure {
+    pub tunnel_id: i32,
+    pub endpoint: std::net::SocketAddr,
+}
+
+/// STUN observations are Internet endpoints, unlike explicitly configured LAN addresses.
+pub fn valid_openvpn_stun_ip(ip: std::net::IpAddr, ipv6: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) if !ipv6 => {
+            let [a, b, c, _] = ip.octets();
+            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_documentation()
+                || a == 0 || a >= 224 || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && c == 0) || (a == 192 && b == 88 && c == 99)
+                || (a == 198 && (b == 18 || b == 19)))
+        }
+        std::net::IpAddr::V6(ip) if ipv6 => {
+            let [a, b, c, ..] = ip.segments();
+            // Limit discovery to global unicast, excluding documentation, transition and special-use blocks.
+            a & 0xe000 == 0x2000 && a != 0x2002 && (a, b) != (0x2001, 0x0db8)
+                && !(a == 0x2001 && b < 0x0200) && !(a == 0x3fff && b < 0x1000)
+                && (a, b, c) != (0x2620, 0x004f, 0x8000)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct OpenvpnListenerPorts {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ipv4: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ipv6: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tcp_ipv4: Vec<OpenvpnTcpCandidate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tcp_ipv6: Vec<OpenvpnTcpCandidate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_tcp_endpoints: Vec<OpenvpnTcpFailure>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ClientReport {
+    // Keep the existing Features request shape for older controllers.
+    #[serde(flatten)]
+    pub features: FeatureSupport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openvpn_listener_ports: Option<OpenvpnListenerPorts>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum ControlRequest {
     Enroll(EnrollmentRequest),
-    Features(FeatureSupport),
+    Features(ClientReport),
     Snapshot,
     TunnelAnswerEnvelope(EncryptedEnvelope),
     WireguardStats(Vec<WireguardStats>),

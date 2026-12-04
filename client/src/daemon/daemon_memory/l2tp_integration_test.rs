@@ -7,7 +7,7 @@ use wireguard_control::{Backend, DeviceUpdate, InterfaceName, Key, PeerConfigBui
 async fn direct_policy_and_port_collision_fail_closed() {
     let mut config = crate::config::ClientConfig::default();
     config.tunnel_protocols.l2tp = true;
-    let mut snapshot = TopologySnapshot { node_id: 1, revision: 1, tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, l2tp_tunnels: vec![cat4igp_shared::control::L2tpTunnelInfo {
+    let mut snapshot = TopologySnapshot { node_id: 1, revision: 1, tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new(), l2tp_tunnels: vec![cat4igp_shared::control::L2tpTunnelInfo {
         tunnel_id: 1, peer_node_id: 2, local_endpoint: "192.0.2.1".into(), remote_endpoint: "192.0.2.2".into(), local_port: 51820, remote_port: 1701,
         local_session_id: 1, remote_session_id: 2, local_cookie: "0101010101010101".into(), remote_cookie: "0202020202020202".into(), security_mode: "pure".into(), wireguard_tunnel_id: None, mtu: 1500,
     }] };
@@ -30,7 +30,7 @@ async fn reconciliation_reports_each_independent_failure() {
     };
     let mut second = info.clone();
     second.tunnel_id = 2;
-    let snapshot = TopologySnapshot { node_id: 1, revision: 1, tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, l2tp_tunnels: vec![info, second] };
+    let snapshot = TopologySnapshot { node_id: 1, revision: 1, tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new(), l2tp_tunnels: vec![info, second] };
     let error = DaemonMemory::new(config).reconcile_l2tp(&snapshot).await.unwrap_err();
     assert!(error.contains("L2TP 1:") && error.contains("L2TP 2:"));
     let mut excluded_snapshot = snapshot;
@@ -65,7 +65,7 @@ async fn reconcile_wireguard_resources_are_shared_and_cleaned() {
     second.local_port = 42003;
     second.remote_port = 42004;
     let wg_info = WireguardTunnelInfo { tunnel_id: 10, peer_node_id: 2, public_key: String::new(), preferred_port: 41000, remote_endpoint: Some("192.0.2.2:41000".into()), local_address: None, local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered, mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0, refresh_mode: Default::default(), refresh: Default::default() };
-    let mut snapshot = TopologySnapshot { node_id: 1, revision: 1, tunnels: vec![wg_info], l2tp_tunnels: vec![info, second], l2tp_v2_tunnels: vec![], l2tp_availability: None };
+    let mut snapshot = TopologySnapshot { node_id: 1, revision: 1, tunnels: vec![wg_info], l2tp_tunnels: vec![info, second], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() };
     memory.reconcile_l2tp(&snapshot).await.unwrap();
     memory.reconcile_l2tp(&snapshot).await.unwrap();
     assert!(memory.l2tp.lock().await.get(&20).unwrap().tunnel.is_ift_created());

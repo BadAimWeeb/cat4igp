@@ -82,6 +82,8 @@ pub struct Invite {
     pub used_count: i32,
     pub override_join_mesh: Option<i32>,
     pub max_uses: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_group: Option<String>,
 }
 
 #[derive(Insertable)]
@@ -105,6 +107,7 @@ pub struct MeshGroup {
     pub auto_wireguard_fec: bool,
     pub auto_wireguard_faketcp: bool,
     pub wireguard_family: String,
+    pub topology: String,
 }
 
 impl MeshGroup {
@@ -135,6 +138,7 @@ pub struct MeshGroupMembership {
     pub mesh_group_id: i32,
     pub node_id: i32,
     pub created_at: chrono::NaiveDateTime,
+    pub mesh_group: Option<String>,
 }
 
 #[derive(Insertable)]

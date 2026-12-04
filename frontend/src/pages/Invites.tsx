@@ -10,7 +10,7 @@ import {
   TableCell,
   TextField,
 } from "@mui/material";
-import type { Inventory } from "../api/inventory";
+import { meshGroups, type Inventory, type MeshGroup } from "../api/inventory";
 import { ActionMenu, IconAction } from "../components/Controls";
 import { NumberField } from "../components/NumberField";
 
@@ -21,7 +21,7 @@ export function Invites({
   confirmed,
 }: {
   invites: Inventory["invites"];
-  meshName: (id: number | null) => string;
+  meshName: (id: number | null, group?: MeshGroup | null) => string;
   disabled: boolean;
   confirmed: (payload: object, label: string, warning: string) => void;
 }) {
@@ -46,7 +46,7 @@ export function Invites({
                 <TableCell component="th" scope="row">
                   #{i.id}
                 </TableCell>
-                <TableCell>{meshName(i.mesh_id)}</TableCell>
+                <TableCell>{meshName(i.mesh_id, i.group)}</TableCell>
                 <TableCell>
                   {i.used_count} / {i.max_uses || "Unlimited"}
                 </TableCell>
@@ -82,10 +82,12 @@ export function Invites({
 
 export function CreateInvite({
   meshes,
+  meshName,
   disabled,
   createInvite,
 }: {
   meshes: Inventory["meshes"];
+  meshName: (id: number | null, group?: MeshGroup | null) => string;
   disabled: boolean;
   createInvite: (event: FormEvent<HTMLFormElement>) => void;
 }) {
@@ -109,11 +111,16 @@ export function CreateInvite({
             name="mesh"
           >
             <option value="">Use global default</option>
-            {meshes.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name} · #{m.id}
-              </option>
-            ))}
+            {/* An A/B mesh join must name its group: one option per group (#3A, #3B). */}
+            {meshes.flatMap((m) =>
+              m.topology === "bipartite"
+                ? meshGroups.map((g) => (
+                    <option key={`${m.id}:${g}`} value={`${m.id}:${g}`}>
+                      {meshName(m.id, g)}
+                    </option>
+                  ))
+                : [<option key={m.id} value={m.id}>{meshName(m.id)}</option>],
+            )}
           </TextField>
           <NumberField
             size="small"

@@ -159,6 +159,21 @@ def main():
                 try:
                     conn.request(self.command, self.path, body, headers)
                     response = conn.getresponse()
+                    if response.getheader("Content-Type", "").startswith("text/event-stream"):
+                        self.send_response(response.status)
+                        for key, value in response.getheaders():
+                            if key.lower() not in hop | {"content-length"}:
+                                self.send_header(key, value)
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.close_connection = True
+                        try:
+                            while line := response.readline():
+                                self.wfile.write(line)
+                                self.wfile.flush()
+                        except (ConnectionError, TimeoutError):
+                            pass  # Browser closed the subscription or ingress timed out.
+                        return
                     data = response.read()
                     if "?cross-site=" in self.path:
                         observations.append({"method": self.command, "path": self.path,
@@ -267,6 +282,13 @@ def main():
                 assert response.status == expected, f"{path}: expected {expected}, got {response.status}"
                 return response.headers, data
 
+        def subscribe():
+            stream = client.open(urllib.request.Request(origin + "/admin/inventory/events"), timeout=10)
+            assert stream.headers.get_content_type() == "text/event-stream"
+            assert stream.headers["Cache-Control"] == "no-store"
+            assert stream.readline() == b": ready\n" and stream.readline() == b"\n"
+            return stream
+
         try:
             urllib.request.urlopen(origin, context=ssl.create_default_context(), timeout=10)
         except urllib.error.URLError as error:
@@ -294,6 +316,7 @@ def main():
         assert len(stored) == 1 and stored[0].secure and stored[0].path == "/"
         request("/admin/me", 200)
         request("/admin/me", 401, headers={"Cookie": "__Host-cat4igp=invalid"})
+        request("/admin/inventory/events", 401, headers={"Cookie": "__Host-cat4igp=invalid"})
         action = {"action": "create_mesh", "name": "HTTPS smoke", "auto_wireguard": False, "mtu": 1420}
         mutation = {**post, "Idempotency-Key": "https-smoke-mesh"}
         request("/admin/actions", 403, action, {k: v for k, v in mutation.items() if k != "Origin"})
@@ -304,10 +327,15 @@ def main():
             print("PASS: independent HTTP client with valid session + cross-site Origin JSON action 403; session still 200 (not a browser CORS test)")
         request("/admin/actions", 415, action, {**mutation, "Content-Type": "text/plain"})
         assert not json.loads(request("/admin/inventory", 200)[1])["meshes"]
-        first = json.loads(request("/admin/actions", 200, action, mutation)[1])
+        with subscribe() as stream:
+            first = json.loads(request("/admin/actions", 200, action, mutation)[1])
+            assert stream.readline() == b"event: inventory\n"
+            assert stream.readline() == b"data: {}\n"
         assert first["committed"]
         assert json.loads(request("/admin/actions", 200, action, mutation)[1]) == first
         assert len(json.loads(request("/admin/inventory", 200)[1])["meshes"]) == 1
+        with subscribe():
+            assert json.loads(request("/admin/inventory", 200)[1])["meshes"][0]["name"] == "HTTPS smoke"
         request("/admin/replicas", 404)  # Replication management is not part of the standalone API.
         backend[0] = ports[1]
         request("/admin/me", 200)  # Same cookie, same origin, independent controller process.
@@ -344,13 +372,24 @@ def main():
                     {**mutation, "Idempotency-Key": "https-smoke-expired"})
             signed_cookie(now + 60 - 900, now + 60)
             assert json.loads(request("/admin/inventory", 200)[1]) == before, "expired JWT mutated inventory"
+        now = int(time.time())
+        signed_cookie(now + 3 - 900, now + 3)
+        with subscribe() as stream:
+            assert stream.readline() == b"event: session-expired\n"
+            assert stream.readline() == b"data: {}\n"
+            assert not stream.read().strip()
         jar.clear()
         jar.set_cookie(stored[0])
         request("/admin/logout", 403, {}, {**post, "Origin": "https://evil.example"})
         request("/admin/me", 200)
-        headers, _ = request("/admin/logout", 204, {}, post)
+        with subscribe() as stream:
+            headers, _ = request("/admin/logout", 204, {}, post)
+            assert stream.readline() == b"event: session-expired\n"
+            assert stream.readline() == b"data: {}\n"
+            assert not stream.read().strip()
         assert "Max-Age=0" in headers["Set-Cookie"] and not list(jar)
         request("/admin/me", 401)
+        print("PASS: HTTPS inventory events follow commits and close on expiry or revocation")
         if args.browser:
             backend[0] = ports[0]
             now = int(time.time())

@@ -5,10 +5,49 @@ fn feature_support_defaults_missing_fields_to_unsupported() {
     let features: FeatureSupport = serde_json::from_str(r#"{"wireguard":true,"future":true}"#).unwrap();
     assert!(features.wireguard);
     assert!(!features.fec && !features.faketcp && !features.l2tp_v2 && !features.l2tp_v3);
+    assert_eq!(features.openvpn, None);
     assert!(FeatureSupport::server().supports(features));
     assert!(!features.supports(FeatureSupport { fec: true, ..Default::default() }));
-    let message = ControlRequest::Features(features);
-    assert!(matches!(serde_json::from_str::<ControlRequest>(&serde_json::to_string(&message).unwrap()).unwrap(), ControlRequest::Features(value) if value == features));
+    let message = ControlRequest::Features(ClientReport { features, ..Default::default() });
+    assert!(matches!(serde_json::from_str::<ControlRequest>(&serde_json::to_string(&message).unwrap()).unwrap(), ControlRequest::Features(value) if value.features == features));
+}
+
+#[test]
+fn openvpn_fingerprint_is_optional_in_control_feature_reports() {
+    let fingerprint = OpenvpnFingerprint([17; 32]);
+    let features = FeatureSupport { openvpn: Some(OpenvpnSupport::Client { fingerprint }), ..Default::default() };
+    let report = ClientReport { features, ..Default::default() };
+    let json = serde_json::to_string(&ControlRequest::Features(report)).unwrap();
+    assert!(matches!(serde_json::from_str::<ControlRequest>(&json).unwrap(), ControlRequest::Features(report) if report.features.openvpn_fingerprint() == Some(fingerprint)));
+    assert_eq!(FeatureSupport::server().openvpn, Some(OpenvpnSupport::Controller));
+    assert_eq!(FeatureSupport::server().openvpn_fingerprint(), None);
+}
+
+#[test]
+fn client_report_preserves_flat_legacy_features_wire_shape() {
+    let ControlRequest::Features(mut report) = serde_json::from_str(r#"{"Features":{"wireguard":true,"tcp_port_range":{"min":51820,"max":52000}}}"#).unwrap() else { panic!("expected features") };
+    assert!(report.features.wireguard);
+    assert!(report.client_version.is_none() && report.openvpn_listener_ports.is_none());
+    report.client_version = Some("0.2.1+test".into());
+    report.openvpn_listener_ports = Some(OpenvpnListenerPorts { ipv4: vec![51820], ..Default::default() });
+    let json = serde_json::to_value(ControlRequest::Features(report.clone())).unwrap();
+    assert_eq!(json["Features"]["client_version"], "0.2.1+test");
+    assert!(json["Features"].get("tcp_port_range").is_none());
+    assert_eq!(serde_json::from_value::<FeatureSupport>(json["Features"].clone()).unwrap(), report.features);
+    assert!(matches!(serde_json::from_value::<ControlRequest>(json).unwrap(), ControlRequest::Features(received) if received == report));
+}
+
+#[test]
+fn openvpn_stun_address_classes_are_family_specific() {
+    for (ipv6, public, rejected) in [
+        (false, "8.8.8.8", &["10.0.0.1", "127.0.0.1", "100.64.0.1", "169.254.1.1", "192.0.2.1", "198.18.1.1", "224.0.0.1"][..]),
+        (true, "2606:4700::1", &["::", "::1", "fd00::1", "fe80::1", "ff02::1", "::ffff:8.8.8.8", "2001:db8::1", "2002:808:808::1"][..]),
+    ] {
+        let public = public.parse().unwrap();
+        assert!(valid_openvpn_stun_ip(public, ipv6));
+        assert!(!valid_openvpn_stun_ip(public, !ipv6));
+        for address in rejected { assert!(!valid_openvpn_stun_ip(address.parse().unwrap(), ipv6), "{address}"); }
+    }
 }
 
 #[test]
@@ -101,7 +140,7 @@ fn encrypted_snapshot_rejects_tampering() {
         tunnels: Vec::new(),
         l2tp_tunnels: Vec::new(),
         l2tp_v2_tunnels: Vec::new(),
-        l2tp_availability: None,
+        l2tp_availability: None, openvpn_tunnels: Vec::new(),
     };
     let envelope = seal_topology_snapshot(
         &signing,
@@ -280,7 +319,7 @@ fn low_order_x25519_keys_are_rejected_at_all_control_boundaries() {
     };
     let snapshot = TopologySnapshot {
         node_id: 7, revision: 1, tunnels: vec![], l2tp_tunnels: vec![],
-        l2tp_v2_tunnels: vec![], l2tp_availability: None,
+        l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new(),
     };
     let answer = TunnelAnswer { tunnel_id: 7, decline_type: None, endpoint: None, refresh: None };
     assert!(validate_encryption_public_key(&public).is_ok());

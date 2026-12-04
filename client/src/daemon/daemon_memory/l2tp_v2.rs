@@ -190,7 +190,7 @@ mod tests {
     }
 
     fn snapshot(info: L2tpV2TunnelInfo) -> TopologySnapshot {
-        TopologySnapshot { node_id: 1, revision: 1, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![info], l2tp_availability: None }
+        TopologySnapshot { node_id: 1, revision: 1, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![info], l2tp_availability: None, openvpn_tunnels: Vec::new() }
     }
 
     fn active(info: L2tpV2TunnelInfo, fail_cleanup: bool) -> ActiveL2tpV2 {

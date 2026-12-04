@@ -92,6 +92,14 @@ pub(crate) enum Action {
         auto_l2tp_v3_mtu: Option<i32>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dedicated_wireguard: bool,
+        #[serde(default, skip_serializing_if = "cat4igp_shared::rest::operator::MeshTopology::is_full")]
+        topology: cat4igp_shared::rest::operator::MeshTopology,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_openvpn: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        openvpn_family: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        openvpn_mtu: Option<u16>,
     },
     UpdateMesh {
         id: i32,
@@ -105,6 +113,24 @@ pub(crate) enum Action {
         fec: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         faketcp: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auto_openvpn: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        openvpn_family: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        openvpn_mtu: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auto_wireguard: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wireguard_family: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auto_l2tp_v2: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auto_l2tp_v3: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auto_l2tp_v2_mtu: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auto_l2tp_v3_mtu: Option<i32>,
     },
     SetMeshFec {
         id: i32,
@@ -125,6 +151,8 @@ pub(crate) enum Action {
     AddMembership {
         mesh_id: i32,
         node_id: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group: Option<cat4igp_shared::rest::operator::MeshGroup>,
     },
     RemoveMembership {
         mesh_id: i32,
@@ -161,6 +189,14 @@ pub(crate) enum Action {
         wireguard_tunnel_id: Option<i32>,
     },
     DeleteL2tpV2Tunnel { id: i32 },
+    CreateAutoOpenvpnTunnel {
+        node_id_peer1: i32, node_id_peer2: i32, ipv6: bool, mtu: u16,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force_duplicate: bool,
+    },
+    CreateOpenvpnTunnel { listener_node_id: i32, dialer_node_id: i32, link: crate::openvpn::Link<Option<cat4igp_shared::control::OpenvpnFingerprint>> },
+    DeleteOpenvpnTunnel { id: i32 },
+    UpdateOpenvpnPins { id: i32, fingerprints: crate::openvpn::PinPair },
 }
 
 
@@ -250,11 +286,12 @@ fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
 }
 
-fn mesh_uses_proxy(conn: &mut diesel::SqliteConnection, mesh: i32, mtu: Option<i32>) -> Result<bool, Error> {
+fn mesh_uses_proxy(conn: &mut diesel::SqliteConnection, mesh: i32, mtu: Option<i32>, families: &[bool]) -> Result<bool, Error> {
     use diesel::prelude::*;
     let mut links = wireguard_tunnels::table.inner_join(tunnel_intents::table.on(tunnel_intents::tunnel_id.eq(wireguard_tunnels::id)))
         .filter(tunnel_intents::kind.eq("mesh")).filter(tunnel_intents::mesh_id.eq(mesh)).select(wireguard_tunnels::id).into_boxed();
     if let Some(mtu) = mtu { links = links.filter(wireguard_tunnels::mtu.eq(mtu)); }
+    links = links.filter(wireguard_tunnels::endpoint_ipv6.eq_any(families.iter().copied()));
     for id in links.load::<i32>(conn)? {
         if crate::refresh::load(conn, id)?.mode == cat4igp_shared::control::RefreshMode::Proxy {
             return Ok(true);
@@ -263,13 +300,71 @@ fn mesh_uses_proxy(conn: &mut diesel::SqliteConnection, mesh: i32, mtu: Option<i
     Ok(false)
 }
 
+fn apply_l2tp_addresses(conn: &mut diesel::SqliteConnection, command: &Mutation) -> Result<Result<Option<String>, String>, Error> {
+    use diesel::prelude::*;
+    use crate::schema::wireguard_tunnels as w;
+    let (peers, underlay, auto_outer, auto_ppp) = match &command.action {
+        Action::CreateL2tpTunnel { node_id_peer1, node_id_peer2, wireguard_tunnel_id, endpoint_peer1, endpoint_peer2, .. } =>
+            ((*node_id_peer1, *node_id_peer2), *wireguard_tunnel_id, endpoint_peer1.is_empty() && endpoint_peer2.is_empty(), false),
+        Action::CreateL2tpV2Tunnel { node_id_peer1, node_id_peer2, wireguard_tunnel_id, endpoint_peer1, endpoint_peer2, address_peer1, address_peer2, .. } =>
+            ((*node_id_peer1, *node_id_peer2), *wireguard_tunnel_id, endpoint_peer1.is_empty() && endpoint_peer2.is_empty(), address_peer1.is_empty() && address_peer2.is_empty()),
+        _ => return topology_mutation(conn, command),
+    };
+    let automatic_underlay = underlay.filter(|_| auto_outer);
+    if automatic_underlay.is_none() && !auto_ppp { return topology_mutation(conn, command); }
+    let mut rejection = None;
+    let result = conn.transaction::<_, Error, _>(|conn| {
+        let mut command = command.clone();
+        if let Some(id) = automatic_underlay {
+            if !crate::tunnel::supports_underlay(conn, id, peers, "wireguard")? {
+                return Ok(Err("WireGuard tunnel must connect the same nodes".into()));
+            }
+            let mut pair = crate::wireguard_ipv4::ensure(conn, id)?;
+            if w::table.find(id).select(w::node_id_peer1).first::<i32>(conn)? != peers.0 { pair.reverse(); }
+            match &mut command.action {
+                Action::CreateL2tpTunnel { endpoint_peer1, endpoint_peer2, .. } |
+                Action::CreateL2tpV2Tunnel { endpoint_peer1, endpoint_peer2, .. } => {
+                    [*endpoint_peer1, *endpoint_peer2] = pair.map(|ip| ip.to_string());
+                }
+                _ => unreachable!(),
+            }
+        }
+        if auto_ppp && let Action::CreateL2tpV2Tunnel { address_peer1, address_peer2, .. } = &mut command.action {
+            let Some(pair) = crate::wireguard_ipv4::LinkPool::load(conn)?.take(0) else {
+                rejection = Some("Tunnel IPv4 address pool exhausted".into());
+                return Err(diesel::result::Error::RollbackTransaction.into());
+            };
+            [*address_peer1, *address_peer2] = pair.map(|ip| ip.to_string());
+        }
+        match topology_mutation(conn, &command)? {
+            Ok(value) => Ok(Ok(value)),
+            Err(error) => {
+                rejection = Some(error);
+                Err(diesel::result::Error::RollbackTransaction.into())
+            }
+        }
+    });
+    if let Err(error) = &result && matches!(error.downcast_ref(), Some(diesel::result::Error::RollbackTransaction))
+        && let Some(error) = rejection { return Ok(Err(error)); }
+    result
+}
+
 fn topology_mutation(
     conn: &mut diesel::SqliteConnection,
     command: &Mutation,
 ) -> Result<Result<Option<String>, String>, Error> {
     use diesel::prelude::*;
+    let openvpn_link = match &command.action {
+        Action::CreateOpenvpnTunnel { listener_node_id, dialer_node_id, link } => Some(link.resolve(conn, *listener_node_id, *dialer_node_id)?),
+        Action::UpdateOpenvpnPins { id, fingerprints } => Some(crate::openvpn::confirmed_pin_update(conn, *id, *fingerprints)?),
+        _ => None,
+    };
+    let openvpn_link = match openvpn_link.transpose() {
+        Ok(link) => link,
+        Err(error) => return Ok(Err(error.into())),
+    };
     let missing = match &command.action {
-        Action::AddMembership { mesh_id, node_id }
+        Action::AddMembership { mesh_id, node_id, .. }
         | Action::RemoveMembership { mesh_id, node_id } => (!(*mesh_id > 0
             && diesel::select(exists(mesh_groups::table.find(mesh_id)))
                 .get_result::<bool>(conn)?)
@@ -294,13 +389,37 @@ fn topology_mutation(
                 || !diesel::select(exists(nodes::table.find(node_id_peer2))).get_result::<bool>(conn)?)
                 .then_some("node not found or identical")
         }
+        Action::CreateAutoOpenvpnTunnel { node_id_peer1, node_id_peer2, mtu, .. } => {
+            if !cat4igp_shared::control::OPENVPN_MTU_RANGE.contains(mtu) { return Ok(Err("invalid OpenVPN MTU".into())); }
+            (node_id_peer1 == node_id_peer2 || *node_id_peer1 <= 0 || *node_id_peer2 <= 0
+                || !diesel::select(exists(nodes::table.find(node_id_peer1))).get_result::<bool>(conn)?
+                || !diesel::select(exists(nodes::table.find(node_id_peer2))).get_result::<bool>(conn)?)
+                .then_some("node not found or identical")
+        }
         Action::CreateL2tpTunnel { node_id_peer1, node_id_peer2, .. } | Action::CreateL2tpV2Tunnel { node_id_peer1, node_id_peer2, .. } => (node_id_peer1 == node_id_peer2 || *node_id_peer1 <= 0 || *node_id_peer2 <= 0 || !diesel::select(exists(nodes::table.find(node_id_peer1))).get_result::<bool>(conn)? || !diesel::select(exists(nodes::table.find(node_id_peer2))).get_result::<bool>(conn)?).then_some("node not found or identical"),
         Action::DeleteL2tpTunnel { id } => (!crate::db::l2tp_rows(conn)?.iter().any(|row| row.id == *id)).then_some("L2TP tunnel not found"),
         Action::DeleteL2tpV2Tunnel { id } => (!crate::db::l2tp_v2_rows(conn)?.iter().any(|row| row.id == *id)).then_some("L2TPv2 tunnel not found"),
+        Action::CreateOpenvpnTunnel { .. } | Action::UpdateOpenvpnPins { .. } => None,
+        Action::DeleteOpenvpnTunnel { id } => (!crate::openvpn::exists(conn, *id)?).then_some("OpenVPN tunnel not found"),
         _ => return Err("not a topology mutation".into()),
     };
-    if let Some(message) = missing {
-        return Ok(Err(message.into()));
+    if let Some(message) = missing { return Ok(Err(message.into())); }
+    if let Action::DeleteOpenvpnTunnel { id } = &command.action
+        && crate::mesh_openvpn::mesh_only(conn, *id)? {
+        return Ok(Err("remove the mesh membership or disable Auto OpenVPN to remove this tunnel".into()));
+    }
+    if let Action::AddMembership { mesh_id, node_id, group } = &command.action {
+        let topology = mesh_groups::table.find(mesh_id).select(mesh_groups::topology).first::<String>(conn)?;
+        let requested = group.map(|group| group.as_str());
+        if !crate::db::valid_mesh_group(&topology, requested) {
+            return Ok(Err(crate::db::mesh_group_error(&topology).into()));
+        }
+        let current = mesh_group_memberships::table.filter(mesh_group_memberships::mesh_group_id.eq(mesh_id))
+            .filter(mesh_group_memberships::node_id.eq(node_id)).select(mesh_group_memberships::mesh_group)
+            .first::<Option<String>>(conn).optional()?;
+        if current.is_some_and(|current| current.as_deref() != requested) {
+            return Ok(Err("remove the existing membership before changing A/B group".into()));
+        }
     }
     if let Action::DeleteWireguardTunnel { tunnel_id } = &command.action {
         if diesel::select(exists(tunnel_intents::table.filter(tunnel_intents::tunnel_id.eq(tunnel_id))
@@ -350,10 +469,13 @@ fn topology_mutation(
     if let Action::CreateL2tpV2Tunnel { node_id_peer1, node_id_peer2, endpoint_peer1, endpoint_peer2, udp_port_peer1, udp_port_peer2, address_peer1, address_peer2, secret, mtu, wireguard_tunnel_id } = &command.action {
         let ipv4 = |s: &str| s.parse::<std::net::Ipv4Addr>().ok().filter(|v| !v.is_unspecified() && !v.is_multicast() && !v.is_broadcast() && !v.is_loopback() && v.octets()[0] != 0 && v.octets()[0] < 240);
         let (a, b) = (ipv4(endpoint_peer1), ipv4(endpoint_peer2));
-        let ppp = |s: &str| ipv4(s).filter(|ip| !ip.is_link_local());
-        let (p, q) = (ppp(address_peer1), ppp(address_peer2));
+        let (p, q) = (ipv4(address_peer1), ipv4(address_peer2));
         if a.is_none() || b.is_none() || a == b || p.is_none() || q.is_none() || p == q || *udp_port_peer1 == 0 || *udp_port_peer2 == 0 || !(1280..=if wireguard_tunnel_id.is_some() { 65000 } else { 1500 }).contains(mtu) || secret.is_empty() || secret.len() > 255 || !secret.bytes().all(|b| (b'!'..=b'~').contains(&b) && !matches!(b, b'"' | b'\\' | b'#')) {
             return Ok(Err("invalid L2TPv2 endpoints, PPP addresses, secret or MTU".into()));
+        }
+        let ppp = [p.unwrap(), q.unwrap()];
+        if ppp.iter().any(|ip| ip.is_link_local()) && !crate::wireguard_ipv4::LinkPool::load(conn)?.is_free(ppp) {
+            return Ok(Err("PPP address already used by another tunnel".into()));
         }
         if let Some(id) = wireguard_tunnel_id {
             if !crate::tunnel::supports_underlay(conn, *id, (*node_id_peer1, *node_id_peer2), "wireguard")? { return Ok(Err("WireGuard tunnel must connect the same nodes".into())); }
@@ -422,7 +544,7 @@ fn topology_mutation(
         }
     }
     if let Action::SetMeshFaketcp { id, faketcp: true } = &command.action {
-        if mesh_uses_proxy(conn, *id, None)? {
+        if mesh_uses_proxy(conn, *id, None, &[false, true])? {
             return Ok(Err("userspace UDP proxy cannot refresh FakeTCP transport".into()));
         }
     }
@@ -439,32 +561,72 @@ fn topology_mutation(
             return Ok(Err("WireGuard sharing requires Auto WireGuard".into()));
         }
     }
-    let edit = if let Action::UpdateMesh { id, name, mtu, dedicated_wireguard, fec, faketcp } = &command.action {
+    let openvpn_policy = if let Action::UpdateMesh { id, auto_openvpn, openvpn_family, openvpn_mtu, .. } = &command.action
+        && (auto_openvpn.is_some() || openvpn_family.is_some() || openvpn_mtu.is_some()) {
+        let current = crate::mesh_openvpn::policy(conn, *id)?;
+        let enabled = auto_openvpn.unwrap_or(current.is_some());
+        if let Some(family) = openvpn_family && (!enabled || !crate::mesh_openvpn::valid_family(family)) {
+            return Ok(Err("OpenVPN endpoint family requires Auto OpenVPN and must be ipv4, ipv6, or both".into()));
+        }
+        if openvpn_mtu.is_some_and(|mtu| !enabled || !cat4igp_shared::control::OPENVPN_MTU_RANGE.contains(&mtu)) {
+            return Ok(Err("OpenVPN MTU requires Auto OpenVPN and must be between 1280 and 9000".into()));
+        }
+        Some(enabled.then(|| {
+            let (family, mtu) = current.unwrap_or_else(|| ("both".into(), cat4igp_shared::control::OPENVPN_DEFAULT_MTU));
+            (openvpn_family.clone().unwrap_or(family), openvpn_mtu.unwrap_or(mtu))
+        }))
+    } else { None };
+    let edit = if let Action::UpdateMesh { id, name, mtu, dedicated_wireguard, fec, faketcp,
+        auto_wireguard, wireguard_family, auto_l2tp_v2, auto_l2tp_v3, auto_l2tp_v2_mtu, auto_l2tp_v3_mtu, .. } = &command.action {
         if name.as_deref().is_some_and(|name| !valid_name(name)) {
             return Ok(Err("invalid mesh name".into()));
         }
         let mut mesh = mesh_groups::table.find(id).first::<crate::models::MeshGroup>(conn)?;
-        if (mtu.is_some() || dedicated_wireguard.is_some() || fec.is_some() || faketcp.is_some()) && !mesh.auto_wireguard {
-            return Ok(Err("WireGuard settings require Auto WireGuard".into()));
+        let previous = mesh.endpoint_families();
+        let was_enabled = mesh.auto_wireguard;
+        let had_faketcp = mesh.auto_wireguard_faketcp;
+        mesh.auto_wireguard = auto_wireguard.unwrap_or(was_enabled);
+        if !mesh.auto_wireguard && (mtu.is_some() || dedicated_wireguard.is_some() || fec.is_some() || faketcp.is_some()
+            || wireguard_family.is_some() || *auto_l2tp_v2 == Some(true) || *auto_l2tp_v3 == Some(true)
+            || auto_l2tp_v2_mtu.is_some() || auto_l2tp_v3_mtu.is_some()) {
+            return Ok(Err("WireGuard and automatic L2TP settings require Auto WireGuard".into()));
         }
-        let target_mtu = mtu.unwrap_or(mesh.auto_wireguard_mtu);
-        if mtu.is_some() && !(1280..=9000).contains(&target_mtu) {
+        if let Some(family) = wireguard_family {
+            if !matches!(family.as_str(), "ipv4" | "ipv6" | "both") { return Ok(Err("invalid WireGuard endpoint family".into())); }
+            mesh.wireguard_family.clone_from(family);
+        }
+        let mtu_changed = mtu.is_some_and(|mtu| mtu != mesh.auto_wireguard_mtu);
+        if mtu.is_some_and(|mtu| !(1280..=9000).contains(&mtu)) {
             return Ok(Err("MTU must be between 1280 and 9000".into()));
         }
-        let sharing = if let Some(dedicated) = dedicated_wireguard {
-            (crate::db::mesh_tunnel_sharing(conn, *id)? == *dedicated).then_some(!dedicated)
-        } else { None };
-        let mtu_changed = target_mtu != mesh.auto_wireguard_mtu;
-        if faketcp == &Some(true) && !mesh.auto_wireguard_faketcp && sharing.is_none()
-            && mesh_uses_proxy(conn, *id, mtu_changed.then_some(target_mtu))?
-        {
+        let share = crate::db::mesh_tunnel_sharing(conn, *id)?;
+        let target_share = if mesh.auto_wireguard { dedicated_wireguard.map_or(share, |dedicated| !dedicated) } else { true };
+        let sharing = (target_share != share).then_some(target_share);
+        mesh.auto_wireguard_mtu = if mesh.auto_wireguard { mtu.unwrap_or(if was_enabled { mesh.auto_wireguard_mtu } else { 1420 }) } else { 0 };
+        mesh.auto_wireguard_fec = mesh.auto_wireguard && fec.unwrap_or(mesh.auto_wireguard_fec);
+        mesh.auto_wireguard_faketcp = mesh.auto_wireguard && faketcp.unwrap_or(had_faketcp);
+        if !mesh.auto_wireguard { mesh.wireguard_family = "both".into(); }
+        let families = mesh.endpoint_families();
+        if mesh.auto_wireguard_faketcp && !had_faketcp && sharing.is_none()
+            && mesh_uses_proxy(conn, *id, mtu_changed.then_some(mesh.auto_wireguard_mtu), families)? {
             return Ok(Err("userspace UDP proxy cannot refresh FakeTCP transport".into()));
         }
+        let l2tp = if !mesh.auto_wireguard && was_enabled {
+            Some([None; 2])
+        } else if auto_l2tp_v2.is_some() || auto_l2tp_v3.is_some() || auto_l2tp_v2_mtu.is_some() || auto_l2tp_v3_mtu.is_some() {
+            let mut policy = crate::mesh_l2tp::policy(conn, *id)?;
+            for (index, (enabled, mtu, min, max)) in [(*auto_l2tp_v2, *auto_l2tp_v2_mtu, 1280, 65000), (*auto_l2tp_v3, *auto_l2tp_v3_mtu, 576, 65477)].into_iter().enumerate() {
+                let active = enabled.unwrap_or(policy[index].is_some());
+                if mtu.is_some_and(|mtu| !active || !(min..=max).contains(&mtu)) {
+                    return Ok(Err(format!("invalid Auto L2TPv{} MTU", index + 2)));
+                }
+                if enabled.is_some() || mtu.is_some() { policy[index] = active.then_some(mtu); }
+            }
+            Some(policy)
+        } else { None };
         if let Some(name) = name { mesh.name.clone_from(name); }
-        mesh.auto_wireguard_mtu = target_mtu;
-        mesh.auto_wireguard_fec = fec.unwrap_or(mesh.auto_wireguard_fec);
-        mesh.auto_wireguard_faketcp = faketcp.unwrap_or(mesh.auto_wireguard_faketcp);
-        Some((mesh, sharing, mtu_changed || sharing.is_some()))
+        let move_links = previous != families || mtu_changed || sharing.is_some();
+        Some((mesh, sharing, previous, move_links, l2tp))
     } else { None };
     // ponytail: untracked legacy writers retain ambiguous ownership; upgrade all writers before removing this guard.
     diesel::insert_into(tunnel_intents::table)
@@ -507,6 +669,20 @@ fn topology_mutation(
         Action::SetTunnelRefreshMode { tunnel_id, mode } => {
             if let Err(error) = crate::refresh::set_mode(conn, *tunnel_id, *mode)? { return Ok(Err(error)); }
         }
+        Action::CreateAutoOpenvpnTunnel { node_id_peer1, node_id_peer2, ipv6, mtu, force_duplicate } => {
+            crate::mesh_openvpn::request_manual(conn, [*node_id_peer1, *node_id_peer2], *ipv6, *mtu, *force_duplicate)?;
+            crate::mesh_openvpn::reconcile(conn, Some(*node_id_peer1), command.applied_at)?;
+        }
+        Action::CreateOpenvpnTunnel { listener_node_id, dialer_node_id, .. } => {
+            crate::openvpn::insert(conn, *listener_node_id, *dialer_node_id, openvpn_link.as_ref().expect("validated OpenVPN link"))?;
+        }
+        Action::UpdateOpenvpnPins { id, .. } => {
+            crate::openvpn::save_pin_update(conn, *id, openvpn_link.as_ref().expect("validated OpenVPN pin update"))?;
+        }
+        Action::DeleteOpenvpnTunnel { id } => {
+            crate::mesh_openvpn::delete_manual(conn, *id)?;
+            crate::mesh_openvpn::reconcile(conn, None, command.applied_at)?;
+        }
         Action::CreateL2tpV2Tunnel { node_id_peer1, node_id_peer2, endpoint_peer1, endpoint_peer2, udp_port_peer1, udp_port_peer2, address_peer1, address_peer2, secret, mtu, wireguard_tunnel_id } => {
             let id = crate::db::next_management_id(conn, "tunnel")?;
             diesel::sql_query("INSERT INTO l2tpv2_tunnels VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
@@ -533,17 +709,26 @@ fn topology_mutation(
             diesel::delete(application_kv::table.find(format!("l2tp_active/{id}"))).execute(conn)?;
             diesel::sql_query("DELETE FROM l2tpv3_tunnels WHERE id=?").bind::<Integer,_>(id).execute(conn)?;
         }
-        Action::UpdateMesh { .. } => {
-            let (mesh, sharing, move_links) = edit.as_ref().expect("validated mesh edit");
+        Action::UpdateMesh { id, .. } => {
+            let (mesh, sharing, previous, move_links, l2tp) = edit.as_ref().expect("validated mesh edit");
             diesel::update(mesh_groups::table.find(mesh.id)).set((
                 mesh_groups::name.eq(&mesh.name),
+                mesh_groups::auto_wireguard.eq(mesh.auto_wireguard),
+                mesh_groups::wireguard_family.eq(&mesh.wireguard_family),
                 mesh_groups::auto_wireguard_mtu.eq(mesh.auto_wireguard_mtu),
                 mesh_groups::auto_wireguard_fec.eq(mesh.auto_wireguard_fec),
                 mesh_groups::auto_wireguard_faketcp.eq(mesh.auto_wireguard_faketcp),
             )).execute(conn)?;
             if *move_links {
-                crate::db::move_mesh_wireguard(conn, mesh, *sharing, command.applied_at)?;
+                crate::db::change_mesh_wireguard_families(conn, mesh, previous, *sharing, command.applied_at)?;
+            }
+            if let Some(policy) = l2tp { crate::mesh_l2tp::set_policy(conn, *id, *policy)?; }
+            if *move_links || l2tp.is_some() {
                 crate::mesh_l2tp::reconcile(conn, None)?;
+            }
+            if let Some(policy) = &openvpn_policy {
+                crate::mesh_openvpn::set_policy(conn, *id, policy.as_ref().map(|(family, mtu)| (family.as_str(), *mtu)))?;
+                crate::mesh_openvpn::reconcile(conn, None, command.applied_at)?;
             }
         }
         Action::SetMeshFec { id, fec } => {
@@ -567,37 +752,28 @@ fn topology_mutation(
             let mesh = mesh_groups::table.find(id).first(conn)?;
             crate::db::move_mesh_wireguard(conn, &mesh, Some(!dedicated_wireguard), command.applied_at)?;
         }
-        Action::AddMembership { mesh_id, node_id }
-        | Action::RemoveMembership { mesh_id, node_id } => {
-            if matches!(command.action, Action::AddMembership { .. }) {
-                crate::db::join_mesh_at(conn, *node_id, *mesh_id, command.applied_at)?;
-            } else {
-                diesel::delete(
-                    tunnel_intents::table
-                        .filter(tunnel_intents::kind.eq("mesh"))
-                        .filter(tunnel_intents::mesh_id.eq(mesh_id))
-                        .filter(
-                            tunnel_intents::tunnel_id.eq_any(
-                                wireguard_tunnels::table
-                                    .filter(
-                                        wireguard_tunnels::node_id_peer1
-                                            .eq(node_id)
-                                            .or(wireguard_tunnels::node_id_peer2.eq(node_id)),
-                                    )
-                                    .select(wireguard_tunnels::id),
-                            ),
-                        ),
-                )
-                .execute(conn)?;
-                diesel::delete(
-                    mesh_group_memberships::table
-                        .filter(mesh_group_memberships::mesh_group_id.eq(mesh_id))
-                        .filter(mesh_group_memberships::node_id.eq(node_id)),
-                )
-                .execute(conn)?;
-            }
+        Action::AddMembership { mesh_id, node_id, group } => {
+            crate::db::join_mesh_at(conn, *node_id, *mesh_id, *group, command.applied_at)?;
+        }
+        Action::RemoveMembership { mesh_id, node_id } => {
+            diesel::delete(
+                tunnel_intents::table
+                    .filter(tunnel_intents::kind.eq("mesh"))
+                    .filter(tunnel_intents::mesh_id.eq(mesh_id))
+                    .filter(tunnel_intents::tunnel_id.eq_any(
+                        wireguard_tunnels::table
+                            .filter(wireguard_tunnels::node_id_peer1.eq(node_id).or(wireguard_tunnels::node_id_peer2.eq(node_id)))
+                            .select(wireguard_tunnels::id),
+                    )),
+            ).execute(conn)?;
+            diesel::delete(
+                mesh_group_memberships::table
+                    .filter(mesh_group_memberships::mesh_group_id.eq(mesh_id))
+                    .filter(mesh_group_memberships::node_id.eq(node_id)),
+            ).execute(conn)?;
         }
         Action::DeleteMesh { id } => {
+            crate::mesh_openvpn::set_policy(conn, *id, None)?;
             crate::db::set_mesh_tunnel_sharing(conn, *id, true)?;
             invalidate_invites(
                 conn,
@@ -621,6 +797,7 @@ fn topology_mutation(
             diesel::sql_query("DELETE FROM application_kv WHERE key IN (SELECT 'l2tp_active/' || id FROM l2tpv3_tunnels WHERE node_id_peer1=? OR node_id_peer2=?)").bind::<Integer,_>(id).bind::<Integer,_>(id).execute(conn)?;
             diesel::sql_query("DELETE FROM l2tpv3_tunnels WHERE node_id_peer1=? OR node_id_peer2=?").bind::<Integer,_>(id).bind::<Integer,_>(id).execute(conn)?;
             diesel::sql_query("DELETE FROM l2tpv2_tunnels WHERE node_id_peer1=? OR node_id_peer2=?").bind::<Integer,_>(id).bind::<Integer,_>(id).execute(conn)?;
+            diesel::sql_query("DELETE FROM openvpn_tunnels WHERE listener_node_id=?1 OR dialer_node_id=?1").bind::<Integer,_>(id).execute(conn)?;
             // Enrollment receipts retain identities from before control identities existed.
             diesel::sql_query("INSERT OR IGNORE INTO application_kv(key,value) SELECT 'node_revocation/' || peer_id, json_object('node_id', ?, 'revoked_at', ?) FROM node_control_identities WHERE node_id = ? UNION ALL SELECT 'node_revocation/' || substr(key,27), json_object('node_id', ?, 'revoked_at', ?) FROM application_kv WHERE substr(key,1,26)='control_enrollment_result/' AND json_extract(json_extract(value,'$.result'), '$.Enrolled.node_id') = ?")
                 .bind::<Integer, _>(id).bind::<diesel::sql_types::Timestamp, _>(command.applied_at).bind::<Integer, _>(id)
@@ -666,10 +843,19 @@ fn topology_mutation(
         _ => return Err("not a topology mutation".into()),
     }
     match &command.action {
+        Action::AddMembership { node_id, .. } => {
+            crate::mesh_openvpn::reconcile(conn, Some(*node_id), command.applied_at)?;
+        }
         Action::RemoveMembership { node_id, .. } => {
             crate::mesh_l2tp::reconcile(conn, Some(*node_id))?;
+            crate::mesh_openvpn::reconcile(conn, Some(*node_id), command.applied_at)?;
         }
-        Action::DeleteMesh { .. } | Action::SetMeshMtu { .. } | Action::SetMeshWireguardSharing { .. } => {
+        Action::DeleteMesh { .. } => {
+            crate::mesh_l2tp::reconcile(conn, None)?;
+            crate::mesh_openvpn::reconcile(conn, None, command.applied_at)?;
+        }
+        Action::DeleteNode { .. } => { crate::mesh_openvpn::reconcile(conn, None, command.applied_at)?; }
+        Action::SetMeshMtu { .. } | Action::SetMeshWireguardSharing { .. } => {
             crate::mesh_l2tp::reconcile(conn, None)?;
         }
         _ => {}
@@ -729,29 +915,41 @@ pub(crate) fn read(
                 nodes::created_at, nodes::last_seen))
                 .load::<(i32, String, TimestampText, Option<TimestampText>)>(conn)?
                 .into_iter().map(|(id, name, created_at, last_seen)| {
-                    let features = crate::db::feature_support(conn, id)?;
-                    Ok(serde_json::json!({"id":id,"name":name,"created_at":created_at,"last_seen":last_seen,"features":features}))
+                    let report = crate::db::client_report(conn, id)?;
+                    let mut row = serde_json::json!({"id":id,"name":name,"created_at":created_at,"last_seen":last_seen,"features":report.as_ref().map(|r| r.features)});
+                    if let Some(report) = report {
+                        if let Some(version) = report.client_version { row["client_version"] = version.into(); }
+                        if let Some(ports) = report.openvpn_listener_ports { row["openvpn_listener_ports"] = serde_json::to_value(ports)?; }
+                    }
+                    Ok(row)
                 }).collect::<Result<Vec<_>, Error>>()?;
             let policies = crate::mesh_l2tp::policies(conn)?;
+            let auto_openvpn = crate::mesh_openvpn::policies(conn)?;
             let meshes = mesh_groups::table.select((mesh_groups::id, mesh_groups::name,
-                mesh_groups::auto_wireguard, mesh_groups::auto_wireguard_mtu, mesh_groups::auto_wireguard_fec, mesh_groups::auto_wireguard_faketcp, mesh_groups::wireguard_family))
-                .load::<(i32, String, bool, i32, bool, bool, String)>(conn)?.into_iter()
-                .map(|(id, name, auto_wireguard, mtu, fec, faketcp, wireguard_family)| {
+                mesh_groups::auto_wireguard, mesh_groups::auto_wireguard_mtu, mesh_groups::auto_wireguard_fec, mesh_groups::auto_wireguard_faketcp, mesh_groups::wireguard_family, mesh_groups::topology))
+                .load::<(i32, String, bool, i32, bool, bool, String, String)>(conn)?.into_iter()
+                .map(|(id, name, auto_wireguard, mtu, fec, faketcp, wireguard_family, topology)| {
                     let [v2, v3] = policies.get(&id).copied().unwrap_or_default();
                     let mut row = serde_json::json!({"id":id,"name":name,"auto_wireguard":auto_wireguard,"mtu":mtu,"fec":fec,"faketcp":faketcp,"wireguard_family":wireguard_family,"auto_l2tp_v2":v2.is_some(),"auto_l2tp_v3":v3.is_some()});
+                    row["topology"] = topology.into();
+                    if let Some((family, mtu)) = auto_openvpn.get(&id) {
+                        row["auto_openvpn"] = true.into();
+                        row["openvpn_family"] = family.as_str().into();
+                        row["openvpn_mtu"] = (*mtu).into();
+                    }
                     if let Some(mtu) = v2.flatten() { row["auto_l2tp_v2_mtu"] = mtu.into(); }
                     if let Some(mtu) = v3.flatten() { row["auto_l2tp_v3_mtu"] = mtu.into(); }
                     if !crate::db::mesh_tunnel_sharing(conn, id)? { row["dedicated_wireguard"] = true.into(); }
                     Ok(row)
                 }).collect::<Result<Vec<_>, Error>>()?;
             let memberships = mesh_group_memberships::table
-                .select((mesh_group_memberships::mesh_group_id, mesh_group_memberships::node_id))
-                .load::<(i32, i32)>(conn)?.into_iter()
-                .map(|(mesh_id, node_id)| serde_json::json!({"mesh_id":mesh_id,"node_id":node_id})).collect::<Vec<_>>();
+                .select((mesh_group_memberships::mesh_group_id, mesh_group_memberships::node_id, mesh_group_memberships::mesh_group))
+                .load::<(i32, i32, Option<String>)>(conn)?.into_iter()
+                .map(|(mesh_id, node_id, group)| serde_json::json!({"mesh_id":mesh_id,"node_id":node_id,"group":group})).collect::<Vec<_>>();
             let invites = invites::table.select((invites::id, invites::created_at,
-                invites::expires_at, invites::used_count, invites::max_uses, invites::override_join_mesh))
-                .load::<(i32, TimestampText, Option<TimestampText>, i32, Option<i32>, Option<i32>)>(conn)?.into_iter()
-                .map(|(id, created_at, expires_at, used_count, max_uses, mesh_id)| serde_json::json!({"id":id,"created_at":created_at,"expires_at":expires_at,"used_count":used_count,"max_uses":max_uses,"mesh_id":mesh_id})).collect::<Vec<_>>();
+                invites::expires_at, invites::used_count, invites::max_uses, invites::override_join_mesh, invites::mesh_group))
+                .load::<(i32, TimestampText, Option<TimestampText>, i32, Option<i32>, Option<i32>, Option<String>)>(conn)?.into_iter()
+                .map(|(id, created_at, expires_at, used_count, max_uses, mesh_id, group)| serde_json::json!({"id":id,"created_at":created_at,"expires_at":expires_at,"used_count":used_count,"max_uses":max_uses,"mesh_id":mesh_id,"group":group})).collect::<Vec<_>>();
             let mut intents = BTreeMap::<i32, Vec<serde_json::Value>>::new();
             for (tunnel_id, kind, mesh_id) in tunnel_intents::table
                 .order((tunnel_intents::tunnel_id, tunnel_intents::kind, tunnel_intents::mesh_id))
@@ -783,7 +981,7 @@ pub(crate) fn read(
                     }
                     Ok(row)
                 }).collect::<Result<Vec<_>, Error>>()?;
-            Ok(serde_json::json!({"server_features":cat4igp_shared::control::FeatureSupport::server(),"nodes":nodes,"meshes":meshes,"memberships":memberships,"invites":invites,"tunnels":tunnels,"l2tp_tunnels":crate::db::l2tp_rows(conn)?,"l2tp_v2_tunnels":crate::db::l2tp_v2_rows(conn)?}))
+            Ok(serde_json::json!({"server_features":cat4igp_shared::control::FeatureSupport::server(),"nodes":nodes,"meshes":meshes,"memberships":memberships,"invites":invites,"tunnels":tunnels,"l2tp_tunnels":crate::db::l2tp_rows(conn)?,"l2tp_v2_tunnels":crate::db::l2tp_v2_rows(conn)?,"openvpn_tunnels":crate::openvpn::inventory(conn)?}))
         }
         Operation::Status => {
             Ok(serde_json::json!({
@@ -926,9 +1124,17 @@ pub(crate) fn apply(
                 auto_l2tp_v2_mtu,
                 auto_l2tp_v3_mtu,
                 dedicated_wireguard,
+                topology,
+                auto_openvpn,
+                openvpn_family,
+                openvpn_mtu,
             } => {
                 let family = wireguard_family.as_deref().unwrap_or("both");
-                if !valid_name(name) || (!(1280..=9000).contains(mtu) && (*auto_wireguard || *mtu != 0))
+                if openvpn_family.as_deref().is_some_and(|family| !*auto_openvpn || !crate::mesh_openvpn::valid_family(family)) {
+                    Err("OpenVPN endpoint family requires Auto OpenVPN and must be ipv4, ipv6, or both".into())
+                } else if openvpn_mtu.is_some_and(|mtu| !*auto_openvpn || !cat4igp_shared::control::OPENVPN_MTU_RANGE.contains(&mtu)) {
+                    Err("OpenVPN MTU requires Auto OpenVPN and must be between 1280 and 9000".into())
+                } else if !valid_name(name) || (!(1280..=9000).contains(mtu) && (*auto_wireguard || *mtu != 0))
                     || (!*auto_wireguard && (*fec || *faketcp || wireguard_family.is_some()))
                     || !matches!(family, "ipv4" | "ipv6" | "both")
                     || (!*auto_wireguard && (*auto_l2tp_v2 || *auto_l2tp_v3))
@@ -947,6 +1153,7 @@ pub(crate) fn apply(
                             mesh_groups::auto_wireguard_fec.eq(fec),
                             mesh_groups::auto_wireguard_faketcp.eq(faketcp),
                             mesh_groups::wireguard_family.eq(family),
+                            mesh_groups::topology.eq(topology.as_str()),
                             mesh_groups::auto_wireguard_mtu.eq(if *auto_wireguard {
                                 *mtu
                             } else {
@@ -955,7 +1162,11 @@ pub(crate) fn apply(
                             mesh_groups::created_at.eq(command.applied_at),
                         ))
                         .execute(conn)?;
-                    crate::mesh_l2tp::set_policy(conn, id, [*auto_l2tp_v2, *auto_l2tp_v3], [*auto_l2tp_v2_mtu, *auto_l2tp_v3_mtu])?;
+                    crate::mesh_l2tp::set_policy(conn, id, [auto_l2tp_v2.then_some(*auto_l2tp_v2_mtu), auto_l2tp_v3.then_some(*auto_l2tp_v3_mtu)])?;
+                    if *auto_openvpn {
+                        crate::mesh_openvpn::set_policy(conn, id, Some((openvpn_family.as_deref().unwrap_or("both"),
+                            openvpn_mtu.unwrap_or(cat4igp_shared::control::OPENVPN_DEFAULT_MTU))))?;
+                    }
                     if *dedicated_wireguard {
                         crate::db::set_mesh_tunnel_sharing(conn, id, false)?;
                     }
@@ -964,7 +1175,7 @@ pub(crate) fn apply(
                     ))
                 }
             }
-            _ => topology_mutation(conn, command)?,
+            _ => apply_l2tp_addresses(conn, command)?,
         };
         save_receipt(conn, &command.request_id, &fingerprint, &result)?;
         Ok(result)
@@ -1058,6 +1269,8 @@ struct Web {
     hashing: Arc<tokio::sync::Semaphore>,
     trusted_proxy: Option<IpAddr>,
     attempts: Arc<std::sync::Mutex<LoginAttempts>>,
+    inventory_events: tokio::sync::watch::Receiver<()>,
+    inventory_subscribers: Arc<tokio::sync::Semaphore>,
 }
 
 // A trusted proxy must replace (not append to) X-Real-IP with the actual client IP.
@@ -1132,6 +1345,10 @@ fn cookie(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(crate) fn session_id(keys: &Keys, token: &str, now: u64) -> Option<String> {
+    session_claims(keys, token, now).map(|claims| claims.jti)
+}
+
+fn session_claims(keys: &Keys, token: &str, now: u64) -> Option<Claims> {
     if token.is_empty() || token.len() > 4096 { return None; }
     let Ok(header) = jsonwebtoken::decode_header(token) else {
         return None;
@@ -1159,7 +1376,7 @@ pub(crate) fn session_id(keys: &Keys, token: &str, now: u64) -> Option<String> {
         && valid_session_id(&data.claims.jti)
         && data.claims.iat <= now
         && data.claims.exp > now
-        && data.claims.exp.checked_sub(data.claims.iat) == Some(LIFE)).then_some(data.claims.jti)
+        && data.claims.exp.checked_sub(data.claims.iat) == Some(LIFE)).then_some(data.claims)
 }
 
 pub(crate) fn verify(keys: &Keys, token: &str, now: u64) -> bool { session_id(keys, token, now).is_some() }
@@ -1186,7 +1403,7 @@ fn trusted_origin(configured: &str, headers: &HeaderMap) -> bool {
             == uri.authority().map(|authority| authority.as_str())
 }
 
-async fn guard(State(web): State<Web>, request: Request, next: Next) -> Response {
+async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Response {
     if !matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
@@ -1208,13 +1425,16 @@ async fn guard(State(web): State<Web>, request: Request, next: Next) -> Response
         );
     }
     if request.uri().path() != "/login" {
-        let Some(id) = cookie(request.headers()).and_then(|token| session_id(&web.keys, token, chrono::Utc::now().timestamp() as u64)) else {
+        let Some(claims) = cookie(request.headers()).and_then(|token| session_claims(&web.keys, token, chrono::Utc::now().timestamp() as u64)) else {
             return failure(StatusCode::UNAUTHORIZED, "unauthorized");
         };
-        match send(&web.jobs, Operation::SessionRevoked(id)).await {
+        match send(&web.jobs, Operation::SessionRevoked(claims.jti.clone())).await {
             Ok(serde_json::Value::Bool(false)) => {},
             Ok(serde_json::Value::Bool(true)) => return failure(StatusCode::UNAUTHORIZED, "unauthorized"),
             _ => return failure(StatusCode::SERVICE_UNAVAILABLE, "authorization unavailable"),
+        }
+        if request.uri().path() == "/inventory/events" {
+            request.extensions_mut().insert(Arc::new(claims));
         }
     }
     let mut response = next.run(request).await;
@@ -1327,6 +1547,44 @@ async fn inventory(State(web): State<Web>) -> Response {
             "authoritative state unavailable",
         ),
     }
+}
+
+async fn inventory_events_handler(State(web): State<Web>, axum::Extension(session): axum::Extension<Arc<Claims>>) -> Response {
+    let Ok(subscription) = web.inventory_subscribers.clone().try_acquire_owned() else {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "too many live inventory subscriptions");
+    };
+    use axum::response::sse::{Event, Sse};
+    use std::convert::Infallible;
+    let mut changes = web.inventory_events.clone();
+    changes.borrow_and_update();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(session.exp.saturating_sub(chrono::Utc::now().timestamp() as u64));
+    let state = (web.jobs, changes, session, deadline, subscription);
+    let events = futures_util::stream::unfold(Some(state), |state| async move {
+        let (jobs, mut changes, session, deadline, subscription) = state?;
+        let expired = || Some((Ok::<_, Infallible>(Event::default().event("session-expired").data("{}")), None));
+        let changed = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return expired(),
+            _ = tokio::time::sleep(Duration::from_secs(8)) => false,
+            result = changes.changed() => {
+                result.ok()?;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                changes.borrow_and_update();
+                true
+            }
+        };
+        if tokio::time::Instant::now() >= deadline { return expired(); }
+        let auth = tokio::time::timeout_at(deadline, send(&jobs, Operation::SessionRevoked(session.jti.clone()))).await;
+        match auth {
+            Ok(Ok(serde_json::Value::Bool(false))) => {},
+            Ok(Ok(serde_json::Value::Bool(true))) | Err(_) => return expired(),
+            _ => return None,
+        }
+        let event = if changed { Event::default().event("inventory").data("{}") } else { Event::default().comment("keepalive") };
+        Some((Ok(event), Some((jobs, changes, session, deadline, subscription))))
+    });
+    use futures_util::StreamExt;
+    let stream = futures_util::stream::once(async { Ok(Event::default().comment("ready")) }).chain(events);
+    ([("x-accel-buffering", "no")], Sse::new(stream)).into_response()
 }
 
 async fn status(State(web): State<Web>) -> Response {
@@ -1445,7 +1703,7 @@ fn localhost_http_requires_matching_authority() {
     validate_keys(&keys).unwrap();
 }
 
-pub(crate) async fn router(jobs: crate::DatabaseSender) -> Result<Router, Error> {
+pub(crate) async fn router(jobs: crate::DatabaseSender, inventory_events: tokio::sync::watch::Receiver<()>) -> Result<Router, Error> {
     let Some(keys) = load_keys()? else { return Ok(Router::new()); };
     let trusted_proxy = match std::env::var("ADMIN_TRUSTED_PROXY_IP") {
         Ok(value) => Some(value.parse::<IpAddr>().map_err(|_| "invalid ADMIN_TRUSTED_PROXY_IP")?),
@@ -1488,16 +1746,18 @@ pub(crate) async fn router(jobs: crate::DatabaseSender) -> Result<Router, Error>
         )
         .await?;
     }
-    Ok(web_router(jobs, keys, trusted_proxy))
+    Ok(web_router(jobs, keys, trusted_proxy, inventory_events))
 }
 
-fn web_router(jobs: crate::DatabaseSender, keys: impl Into<Arc<Keys>>, trusted_proxy: Option<IpAddr>) -> Router {
+fn web_router(jobs: crate::DatabaseSender, keys: impl Into<Arc<Keys>>, trusted_proxy: Option<IpAddr>, inventory_events: tokio::sync::watch::Receiver<()>) -> Router {
     let web = Web {
         jobs,
         keys: keys.into(),
         hashing: Arc::new(tokio::sync::Semaphore::new(2)),
         trusted_proxy,
         attempts: Arc::new(std::sync::Mutex::new(LoginAttempts::default())),
+        inventory_events,
+        inventory_subscribers: Arc::new(tokio::sync::Semaphore::new(32)),
     };
     Router::new()
         .route("/login", post(login))
@@ -1507,6 +1767,7 @@ fn web_router(jobs: crate::DatabaseSender, keys: impl Into<Arc<Keys>>, trusted_p
         )
         .route("/logout", post(logout))
         .route("/inventory", get(inventory))
+        .route("/inventory/events", get(inventory_events_handler))
         .route("/status", get(status))
         .route("/invites", post(invite))
         .route("/actions", post(mutate))
@@ -1531,6 +1792,7 @@ pub(crate) async fn test_gateway(
                 keys: BTreeMap::from([("test".into(), "a".repeat(32))]),
             },
             None,
+            tokio::sync::watch::channel(()).1,
         ),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1640,7 +1902,7 @@ mod tests {
             read(&mut conn, Operation::Inventory).unwrap(),
             serde_json::json!({
                 "server_features":cat4igp_shared::control::FeatureSupport::server(),
-                "nodes":[],"meshes":[],"memberships":[],"invites":[],"tunnels":[],"l2tp_tunnels":[],"l2tp_v2_tunnels":[]
+                "nodes":[],"meshes":[],"memberships":[],"invites":[],"tunnels":[],"l2tp_tunnels":[],"l2tp_v2_tunnels":[],"openvpn_tunnels":[]
             })
         );
         conn.batch_execute(r#"
@@ -1673,17 +1935,17 @@ mod tests {
         );
         assert_eq!(
             inventory["meshes"],
-            serde_json::json!([{"id":1,"name":"mesh","auto_wireguard":true,"mtu":1420,"fec":false,"faketcp":false,"wireguard_family":"both","auto_l2tp_v2":false,"auto_l2tp_v3":false}])
+            serde_json::json!([{"id":1,"name":"mesh","topology":"full","auto_wireguard":true,"mtu":1420,"fec":false,"faketcp":false,"wireguard_family":"both","auto_l2tp_v2":false,"auto_l2tp_v3":false}])
         );
         assert_eq!(
             inventory["memberships"],
-            serde_json::json!([{"mesh_id":1,"node_id":1}])
+            serde_json::json!([{"mesh_id":1,"node_id":1,"group":null}])
         );
         assert_eq!(
             inventory["invites"],
             serde_json::json!([
-                {"id":1,"created_at":"2026-10-20 12:34:56","expires_at":null,"used_count":0,"max_uses":null,"mesh_id":null},
-                {"id":2,"created_at":"2026-10-20 12:34:56","expires_at":"2026-10-21 12:34:56","used_count":0,"max_uses":3,"mesh_id":1}
+                {"id":1,"created_at":"2026-10-20 12:34:56","expires_at":null,"used_count":0,"max_uses":null,"mesh_id":null,"group":null},
+                {"id":2,"created_at":"2026-10-20 12:34:56","expires_at":"2026-10-21 12:34:56","used_count":0,"max_uses":3,"mesh_id":1,"group":null}
             ])
         );
         assert_eq!(
@@ -1766,7 +2028,7 @@ mod tests {
         async fn start(
             jobs: crate::DatabaseSender,
         ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-            let app = Router::new().nest("/admin", router(jobs).await.unwrap());
+            let app = Router::new().nest("/admin", router(jobs, tokio::sync::watch::channel(()).1).await.unwrap());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
@@ -2119,6 +2381,10 @@ mod tests {
                 auto_l2tp_v3: false,
                 auto_l2tp_v2_mtu: None, auto_l2tp_v3_mtu: None,
                 dedicated_wireguard: false,
+                topology: Default::default(),
+                auto_openvpn: false,
+                openvpn_family: None,
+                openvpn_mtu: None,
             },
         };
         let first = apply(&mut conn, &command).unwrap();

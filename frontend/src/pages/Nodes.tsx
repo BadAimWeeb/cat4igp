@@ -1,6 +1,8 @@
-import type { FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   Button,
+  Chip,
+  Stack,
   Dialog,
   DialogTitle,
   DialogContent,
@@ -11,10 +13,46 @@ import {
   TableBody,
   TableRow,
   TableCell,
+  TableSortLabel,
   TextField,
 } from "@mui/material";
 import { ActionMenu } from "../components/Controls";
 import type { Inventory } from "../api/inventory";
+
+const reportedFeatures = [
+  ["wireguard", "WireGuard"], ["l2tp_v2", "L2TPv2"], ["l2tp_v3", "L2TPv3"],
+  ["faketcp", "FakeTCP"], ["fec", "FEC"], ["openvpn", "OpenVPN"],
+] as const;
+
+function ReportedFeatures({ features }: { features: Inventory["nodes"][number]["features"] }) {
+  if (features == null) return "Unknown";
+  const active = reportedFeatures.filter(([key]) => features[key]);
+  return active.length ? (
+    <Stack direction="row" useFlexGap sx={{ gap: 0.5, flexWrap: "wrap", minWidth: "12rem" }}>
+      {active.map(([key, label]) => <Chip key={key} label={label} size="small" variant="outlined" />)}
+    </Stack>
+  ) : "None";
+}
+
+const sqliteTimestamp = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+const relativeTime = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+const ageUnits = [[86400, "day"], [3600, "hour"], [60, "minute"], [1, "second"]] as const;
+const nodeCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+type NodeSort = "name" | "client_version" | "created_at" | "last_seen";
+
+function parseTimestamp(value: string) {
+  return Date.parse(sqliteTimestamp.test(value) ? `${value.replace(" ", "T")}Z` : value);
+}
+
+function lastSeen(value: string | null, now: number) {
+  if (!value) return "Not observed";
+  const timestamp = parseTimestamp(value);
+  if (!Number.isFinite(timestamp)) return value;
+  const seconds = (timestamp - now) / 1000;
+  const [scale, unit] = ageUnits.find(([scale]) => Math.abs(seconds) >= scale) ?? ageUnits[3];
+  const absolute = new Date(timestamp).toISOString();
+  return <time dateTime={absolute} title={absolute}>{relativeTime.format(Math.trunc(seconds / scale), unit)}</time>;
+}
 
 export function Nodes({
   nodes,
@@ -31,6 +69,39 @@ export function Nodes({
   confirmed: (payload: object, label: string, warning: string) => void;
   nodeName: (id: number) => string;
 }) {
+  const [now, setNow] = useState(Date.now);
+  const [{ key, direction }, setSort] = useState<{ key: NodeSort; direction: "asc" | "desc" }>({ key: "name", direction: "asc" });
+  const ordered = useMemo(() => {
+    const chronological = key === "created_at" || key === "last_seen";
+    const value = (node: Inventory["nodes"][number]) => {
+      const text = node[key];
+      if (!text) return null;
+      if (!chronological) return text;
+      const time = parseTimestamp(text);
+      return Number.isFinite(time) ? time : null;
+    };
+    return nodes.map(node => ({ node, value: value(node) })).sort((a, b) => {
+      if (a.value == null || b.value == null) return Number(a.value == null) - Number(b.value == null) || a.node.id - b.node.id;
+      const order = typeof a.value === "number" && typeof b.value === "number"
+        ? a.value - b.value : nodeCollator.compare(String(a.value), String(b.value));
+      return (direction === "asc" ? order : -order) || a.node.id - b.node.id;
+    });
+  }, [nodes, key, direction]);
+  const sortHeader = (column: NodeSort, label: string) => (
+    <TableCell scope="col" sortDirection={key === column ? direction : false}>
+      <TableSortLabel active={key === column} direction={key === column ? direction : "asc"}
+        onClick={() => setSort({ key: column, direction: key === column && direction === "asc" ? "desc" : "asc" })}>
+        {label}
+      </TableSortLabel>
+    </TableCell>
+  );
+  const hasLastSeen = nodes.some(n => n.last_seen != null);
+  useEffect(() => {
+    if (!hasLastSeen) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 5_000);
+    return () => window.clearInterval(timer);
+  }, [hasLastSeen]);
   return (
     <>
       <p className="muted">Last seen ≠ online.</p>
@@ -39,23 +110,25 @@ export function Nodes({
           <caption className="sr-only">Nodes and rename actions</caption>
           <TableHead>
             <TableRow>
-              <TableCell scope="col">Node</TableCell>
-              <TableCell scope="col">Created (SQLite time)</TableCell>
-              <TableCell scope="col">Last seen (SQLite time)</TableCell>
+              {sortHeader("name", "Node")}
+              {sortHeader("client_version", "Client version")}
+              {sortHeader("created_at", "Created")}
+              {sortHeader("last_seen", "Last seen")}
               <TableCell scope="col">Reported features</TableCell>
               <TableCell scope="col">Actions</TableCell>
             </TableRow>
           </TableHead>
           <TableBody>
-            {nodes.map((n) => (
+            {ordered.map(({ node: n }) => (
               <TableRow key={n.id}>
                 <TableCell component="th" scope="row">
                   {n.name}
                   <small>#{n.id}</small>
                 </TableCell>
+                <TableCell>{n.client_version ?? "Not reported"}</TableCell>
                 <TableCell>{n.created_at}</TableCell>
-                <TableCell>{n.last_seen ?? "Not observed"}</TableCell>
-                <TableCell>{n.features == null ? "Unknown" : (Object.entries(n.features).filter(([, enabled]) => enabled).map(([name]) => name).join(", ") || "None")}</TableCell>
+                <TableCell>{lastSeen(n.last_seen, now)}</TableCell>
+                <TableCell><ReportedFeatures features={n.features} /></TableCell>
                 <TableCell>
                   <ActionMenu
                     label={`Actions for node #${n.id}`}

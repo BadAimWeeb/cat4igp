@@ -58,6 +58,7 @@ pub async fn create_invite(
         expires_at,
         max_uses: payload.max_uses,
         join_mesh: payload.join_mesh,
+        group: payload.group,
         reply,
     })
     .map_err(|_| unavailable())?;
@@ -107,6 +108,7 @@ pub async fn get_invites()
                 used_count: inv.used_count,
                 override_join_mesh: inv.override_join_mesh,
                 max_uses: inv.max_uses,
+                group: inv.mesh_group,
             })
             .collect(),
     }))

@@ -82,7 +82,7 @@ async fn kernel_wireguard_static_udp_forward() {
         }
         memory.reconcile_wireguard_tunnels(&cat4igp_shared::control::TopologySnapshot {
             node_id: if a { 1 } else { 2 }, revision: 2, tunnels: vec![],
-            l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None,
+            l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new(),
         }, &private.to_base64()).await.unwrap();
         return;
     }

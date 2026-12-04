@@ -6,6 +6,34 @@ use std::path::{Path, PathBuf};
 pub mod server;
 pub use server::ServerConfig;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "TcpPortRangeFields")]
+pub struct TcpPortRange {
+    pub min: u16,
+    pub max: u32,
+}
+
+#[derive(Deserialize)]
+struct TcpPortRangeFields {
+    min: u16,
+    max: u32,
+}
+
+impl TryFrom<TcpPortRangeFields> for TcpPortRange {
+    type Error = &'static str;
+
+    fn try_from(fields: TcpPortRangeFields) -> Result<Self, Self::Error> {
+        if fields.min == 0 || fields.max <= u32::from(fields.min) || fields.max > 65536 {
+            return Err("TCP port range requires 1 <= min < max <= 65536 (max is exclusive)");
+        }
+        Ok(Self { min: fields.min, max: fields.max })
+    }
+}
+
+impl TcpPortRange {
+    pub fn contains(self, port: u16) -> bool { port >= self.min && u32::from(port) < self.max }
+}
+
 /// Configuration for the client daemon
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientConfig {
@@ -15,8 +43,11 @@ pub struct ClientConfig {
     /// Directory for working data storage
     pub data_dir: PathBuf,
 
-    /// Usable port range for tunnels
+    /// UDP port range reserved for WireGuard.
     pub port_range: PortRange,
+
+    /// TCP listener port range for OpenVPN; defaults to the configured UDP range.
+    pub tcp_port_range: TcpPortRange,
 
     /// Enabled tunnel protocols
     pub tunnel_protocols: TunnelProtocols,
@@ -44,6 +75,10 @@ pub struct ClientConfig {
     /// Optional fixed-destination control traffic relay.
     #[serde(default)]
     pub control_relay: Option<ControlRelay>,
+
+    /// Enable OpenVPN with a generated identity or explicit PEM files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openvpn: Option<OpenvpnConfig>,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +86,7 @@ struct ClientConfigInput {
     daemon_socket: PathBuf,
     data_dir: PathBuf,
     port_range: PortRange,
+    tcp_port_range: Option<TcpPortRange>,
     tunnel_protocols: TunnelProtocols,
     #[serde(default)]
     allow_insecure_l2tp: bool,
@@ -64,6 +100,8 @@ struct ClientConfigInput {
     control_network_id: String,
     #[serde(default)]
     control_relay: Option<ControlRelay>,
+    #[serde(default)]
+    openvpn: Option<OpenvpnConfig>,
     #[serde(default, rename = "control_bootstrap_addresses", deserialize_with = "reject_legacy_control_config")]
     _control_bootstrap_addresses: (),
     #[serde(default, rename = "control_private_network_key", deserialize_with = "reject_legacy_control_config")]
@@ -79,10 +117,20 @@ fn reject_legacy_control_config<'de, D: serde::Deserializer<'de>>(_: D) -> Resul
 impl<'de> Deserialize<'de> for ClientConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let input = ClientConfigInput::deserialize(deserializer)?;
+        if let Some(openvpn) = &input.openvpn {
+            openvpn.validate().map_err(serde::de::Error::custom)?;
+        }
+        let tcp_port_range = input.tcp_port_range.unwrap_or(TcpPortRange {
+            min: input.port_range.min, max: u32::from(input.port_range.max),
+        });
+        if !tcp_port_range.contains(tcp_port_range.min) || tcp_port_range.min == 0 {
+            return Err(serde::de::Error::custom("invalid port_range inherited by tcp_port_range"));
+        }
         Ok(Self {
             daemon_socket: input.daemon_socket,
             data_dir: input.data_dir,
             port_range: input.port_range,
+            tcp_port_range,
             tunnel_protocols: input.tunnel_protocols,
             allow_insecure_l2tp: input.allow_insecure_l2tp,
             l2tp_v2_userspace: input.l2tp_v2_userspace,
@@ -90,7 +138,35 @@ impl<'de> Deserialize<'de> for ClientConfig {
             public_hostname_ipv6: input.public_hostname_ipv6,
             control_network_id: input.control_network_id,
             control_relay: input.control_relay,
+            openvpn: input.openvpn,
         })
+    }
+}
+
+/// With neither path set, use a client-generated identity under `data_dir`. Peers pin
+/// the certificate's SHA-256 (`cat4igp-client openvpn-fingerprint`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OpenvpnConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<PathBuf>,
+}
+
+impl OpenvpnConfig {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let (certificate, private_key) = match (&self.certificate, &self.private_key) {
+            (None, None) => return Ok(()),
+            (Some(certificate), Some(private_key)) => (certificate, private_key),
+            _ => return Err("openvpn certificate and private_key must both be set or both be omitted"),
+        };
+        for path in [certificate, private_key] {
+            if !path.is_absolute() || path.as_os_str().as_encoded_bytes().iter().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+                return Err("openvpn certificate and private_key must be absolute single-line paths");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -141,6 +217,7 @@ impl Default for ClientConfig {
                 min: 51820,
                 max: 52000,
             },
+            tcp_port_range: TcpPortRange { min: 51820, max: 52000 },
             tunnel_protocols: TunnelProtocols {
                 wireguard: true,
                 l2tp: false,
@@ -151,6 +228,7 @@ impl Default for ClientConfig {
             public_hostname_ipv6: None,
             control_relay: None,
             control_network_id: default_control_network_id(),
+            openvpn: None,
         }
     }
 }

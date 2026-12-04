@@ -1,7 +1,7 @@
 use rand::prelude::*;
 use rand::seq::SliceRandom;
 use rand08::{rngs::OsRng, RngCore};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::io::AsRawFd;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -193,8 +193,7 @@ impl PublicIpDetector {
         let mut ipv4_addrs = Vec::new();
         let mut ipv6_addrs = Vec::new();
 
-        let addr_str = format!("{}:3478", hostname);
-        match addr_str.to_socket_addrs() {
+        match tokio::net::lookup_host((hostname, 3478)).await {
             Ok(addrs) => {
                 for addr in addrs {
                     match addr.ip() {
@@ -290,6 +289,10 @@ impl PublicIpDetector {
         if port == 0 {
             return Err("cannot discover a tunnel mapping for UDP port 0".into());
         }
+        self.probe_mapping(port, ipv6).await
+    }
+
+    async fn probe_mapping(&self, port: u16, ipv6: bool) -> Result<std::net::SocketAddr, String> {
         let socket = UdpSocket::bind(if ipv6 {
             format!("[::]:{port}")
         } else {

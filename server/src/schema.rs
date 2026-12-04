@@ -9,6 +9,7 @@ diesel::table! {
         used_count -> Integer,
         max_uses -> Nullable<Integer>,
         override_join_mesh -> Nullable<Integer>,
+        mesh_group -> Nullable<Text>,
     }
 }
 
@@ -18,6 +19,7 @@ diesel::table! {
         mesh_group_id -> Integer,
         node_id -> Integer,
         created_at -> Timestamp,
+        mesh_group -> Nullable<Text>,
     }
 }
 
@@ -31,6 +33,7 @@ diesel::table! {
         auto_wireguard_fec -> Bool,
         auto_wireguard_faketcp -> Bool,
         wireguard_family -> Text,
+        topology -> Text,
     }
 }
 

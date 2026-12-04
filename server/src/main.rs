@@ -1,7 +1,10 @@
 mod admin;
+mod enrollment_bundle;
 mod tunnel;
 mod wireguard_ipv4;
 mod mesh_l2tp;
+mod mesh_openvpn;
+mod openvpn;
 mod refresh;
 
 #[cfg(test)]
@@ -43,11 +46,13 @@ use libp2p::{
 use std::env;
 
 fn refresh_snapshot_supported(snapshot: &cat4igp_shared::control::TopologySnapshot, features: cat4igp_shared::control::FeatureSupport) -> bool {
-    use cat4igp_shared::control::RefreshMode;
-    snapshot.tunnels.iter().all(|t| {
-        (t.refresh_mode != RefreshMode::Proxy || features.refresh_proxy)
-            && (t.refresh_mode != RefreshMode::DualLink && t.refresh.active_generation == 0 && t.refresh.pending.is_none() || features.refresh_dual_link)
-    })
+    use cat4igp_shared::control::{OpenvpnTransport, RefreshMode};
+    (snapshot.openvpn_tunnels.is_empty() || features.openvpn_fingerprint().is_some())
+        && (features.openvpn_dns || !snapshot.openvpn_tunnels.iter().any(|t| matches!(&t.transport, OpenvpnTransport::DnsDialer { .. })))
+        && snapshot.tunnels.iter().all(|t| {
+            (t.refresh_mode != RefreshMode::Proxy || features.refresh_proxy)
+                && (t.refresh_mode != RefreshMode::DualLink && t.refresh.active_generation == 0 && t.refresh.pending.is_none() || features.refresh_dual_link)
+        })
 }
 
 const CONTROL_PROTOCOL: &str = "/cat4igp/control/1";
@@ -69,6 +74,7 @@ pub(crate) enum DatabaseJob {
         expires_at: Option<chrono::NaiveDateTime>,
         max_uses: Option<i32>,
         join_mesh: Option<i32>,
+        group: Option<cat4igp_shared::rest::operator::MeshGroup>,
         reply: tokio::sync::oneshot::Sender<Result<Result<String, String>, diesel::result::Error>>,
     },
 }
@@ -193,12 +199,48 @@ fn control_response(
         }
     };
     match request {
-        cat4igp_shared::control::ControlRequest::Features(features) => {
+        cat4igp_shared::control::ControlRequest::Features(mut report) => {
+            if report.features.openvpn_fingerprint().is_none() {
+                report.features.openvpn = None;
+                report.features.openvpn_dns = false;
+                report.features.openvpn_reachability = None;
+                report.openvpn_listener_ports = None;
+            }
+            report.client_version = report.client_version.filter(|version| {
+                !version.is_empty() && version.len() <= 128 && version.bytes().all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c))
+            });
+            if let Some(ports) = &mut report.openvpn_listener_ports {
+                ports.unavailable.retain(|&port| port != 0);
+                ports.unavailable.sort_unstable();
+                ports.unavailable.dedup();
+                for offers in [&mut ports.ipv4, &mut ports.ipv6] {
+                    offers.retain(|port| *port != 0 && ports.unavailable.binary_search(port).is_err());
+                    offers.sort_unstable();
+                    offers.dedup();
+                    offers.truncate(cat4igp_shared::control::OPENVPN_LISTENER_PORT_LIMIT);
+                }
+                for (mappings, ipv6) in [(&mut ports.tcp_ipv4, false), (&mut ports.tcp_ipv6, true)] {
+                    mappings.retain(|mapping| crate::mesh_openvpn::valid_mapping(*mapping, ipv6)
+                        && ports.unavailable.binary_search(&mapping.local_port).is_err());
+                    mappings.sort_unstable_by_key(|c| (c.local_port, c.endpoint));
+                    mappings.dedup_by_key(|c| c.local_port);
+                    mappings.truncate(cat4igp_shared::control::OPENVPN_STUN_CANDIDATE_LIMIT);
+                }
+                ports.failed_tcp_endpoints.retain(|f| f.tunnel_id > 0 && f.endpoint.port() != 0);
+                ports.failed_tcp_endpoints.truncate(cat4igp_shared::control::OPENVPN_LISTENER_PORT_LIMIT);
+            }
+            crate::mesh_openvpn::sanitize(&mut report.features);
             match conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                crate::db::set_feature_support(conn, identity.node_id, features)?;
-                let mut snapshots = Vec::new();
                 let applied_at = chrono::Utc::now().naive_utc();
-                for node in crate::mesh_l2tp::reconcile(conn, Some(identity.node_id))? {
+                if let Some(ports) = &mut report.openvpn_listener_ports {
+                    crate::mesh_openvpn::record_tcp_failures(conn, identity.node_id, &std::mem::take(&mut ports.failed_tcp_endpoints), applied_at.and_utc().timestamp())?;
+                }
+                crate::db::save_client_report(conn, identity.node_id, &report)?;
+                let mut snapshots = Vec::new();
+                let node = Some(identity.node_id);
+                let mut changed = crate::mesh_l2tp::reconcile(conn, node)?;
+                changed.extend(crate::mesh_openvpn::reconcile(conn, node, applied_at)?);
+                for node in changed {
                     let revision = crate::db::bump_control_revision_at(conn, node, applied_at)?;
                     snapshots.push(crate::db::topology_snapshot(conn, node, revision)?);
                 }
@@ -224,7 +266,7 @@ fn control_response(
                 )?;
                 let features = crate::db::feature_support(conn, identity.node_id)?.unwrap_or_default();
                 if !refresh_snapshot_supported(&snapshot, features) {
-                    return Err(diesel::result::Error::DeserializationError(Box::new(std::io::Error::other("client lacks required refresh capability"))));
+                    return Err(diesel::result::Error::DeserializationError(Box::new(std::io::Error::other("client lacks required tunnel capability"))));
                 }
                 let encryption_key =
                     crate::db::control_identity_for_node(conn, identity.node_id)?.encryption_key;
@@ -407,6 +449,7 @@ fn control_encryption_private_key() -> Result<String, String> {
 async fn run_control_plane(
     jobs: DatabaseSender,
     work: tokio::sync::mpsc::Receiver<DatabaseJob>,
+    inventory_events: tokio::sync::watch::Sender<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listen_address = env::var("CONTROL_BIND_MULTIADDR")?;
     let keypair = control_keypair()?;
@@ -453,6 +496,7 @@ async fn run_control_plane(
             completed,
             worker_key,
             worker_network,
+            inventory_events,
         );
     });
     loop {
@@ -497,16 +541,24 @@ async fn run_control_plane(
     }
 }
 
+fn inventory_change_count(conn: &mut diesel::SqliteConnection) -> i64 {
+    use diesel::prelude::*;
+    diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>("total_changes()"))
+        .get_result::<i64>(conn).expect("SQLite total_changes() must be available")
+}
+
 fn database_worker(
     mut conn: diesel::SqliteConnection,
     mut work: tokio::sync::mpsc::Receiver<DatabaseJob>,
     completed: tokio::sync::mpsc::Sender<ControlCompletion>,
     worker_key: identity::Keypair,
     worker_network: String,
+    inventory_events: tokio::sync::watch::Sender<()>,
 ) -> diesel::SqliteConnection {
     while let Some(job) = work.blocking_recv() {
         let (peer, request, channel) = match job {
             DatabaseJob::Admin { operation, reply } => {
+                let changes_inventory = matches!(operation, admin::Operation::Mutate(_) | admin::Operation::RevokeSession(_));
                 let result = match operation {
                     admin::Operation::Mutate(command) => admin::apply(&mut conn, &command)
                         .map_err(|_| "unavailable; outcome may be unknown".to_string())
@@ -523,6 +575,7 @@ fn database_worker(
                         admin::read(&mut conn, operation).map_err(|_| "unavailable".into())
                     }
                 };
+                if changes_inventory && result.is_ok() { inventory_events.send_replace(()); }
                 let _ = reply.send(result);
                 continue;
             }
@@ -532,6 +585,7 @@ fn database_worker(
                 expires_at,
                 max_uses,
                 join_mesh,
+                group,
                 reply,
             } => {
                 // A disconnected caller must not cancel a potentially committed write.
@@ -553,14 +607,17 @@ fn database_worker(
                             expires_at,
                             max_uses,
                             join_mesh,
+                            group,
                             applied_at: chrono::Utc::now().naive_utc(),
                         },
                     )
                 })();
+                if matches!(&result, Ok(Ok(_))) { inventory_events.send_replace(()); }
                 let _ = reply.send(result);
                 continue;
             }
         };
+        let previous_changes = inventory_change_count(&mut conn);
         let (response, snapshots) = control_response(
             &mut conn,
             &peer,
@@ -569,6 +626,7 @@ fn database_worker(
             &worker_network,
             request,
         );
+        if inventory_change_count(&mut conn) != previous_changes { inventory_events.send_replace(()); }
         let mut pushes = Vec::new();
         for snapshot in snapshots {
             if !matches!(crate::db::feature_support(&mut conn, snapshot.node_id), Ok(Some(features)) if refresh_snapshot_supported(&snapshot, features)) {
@@ -611,10 +669,15 @@ async fn main() -> Result<(), String> {
     dotenv().ok();
     tracing_subscriber::fmt::init();
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, endpoints @ ..] = args.as_slice() {
+        if command == "enrollment-bundle" {
+            return enrollment_bundle::run(endpoints);
+        }
+    }
     let manual = match args.as_slice() {
         [] => false,
         [command] if command == "migrate" => true,
-        _ => return Err("usage: cat4igp-server [migrate]".into()),
+        _ => return Err("usage: cat4igp-server [migrate | enrollment-bundle HOST:PORT ...]".into()),
     };
     let apply = if manual {
         true
@@ -645,13 +708,14 @@ async fn main() -> Result<(), String> {
         return Ok(());
     }
     let (jobs, work) = tokio::sync::mpsc::channel(DATABASE_QUEUE_CAPACITY);
+    let (changes, inventory_events) = tokio::sync::watch::channel(());
     let control_jobs = jobs.clone();
     let mut control = tokio::spawn(async move {
-        run_control_plane(control_jobs, work)
+        run_control_plane(control_jobs, work, changes)
             .await
             .map_err(|e| e.to_string())
     });
-    let app = match router::make_router(jobs.clone()).await {
+    let app = match router::make_router(jobs.clone(), inventory_events).await {
         Ok(app) => app,
         Err(error) => {
             control.abort();

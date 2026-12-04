@@ -312,13 +312,13 @@ try {
   await evaluate(`Array.from(document.querySelectorAll('[role=menuitem]')).find(b => b.textContent === 'Edit mesh…').click()`);
   await wait(`!!document.querySelector('[role=dialog] input[name=name]')`);
   await wait(`document.activeElement.name === 'name'`);
-  assert.equal(await evaluate(`!!document.querySelector('[role=dialog] input[name=dedicated_wireguard]')`), false);
+  assert.equal(await evaluate(`document.querySelector('[role=dialog] input[name=dedicated_wireguard]').disabled`), true);
   assert.equal(await evaluate(`(() => {
     const dialog = document.querySelector('[role=dialog]');
     const save = dialog.querySelector('.MuiDialogActions-root button[type=submit]');
     const cancel = dialog.querySelector('.MuiDialogActions-root button:not([type=submit])');
     return save.form === dialog.querySelector('form') && save.classList.contains('MuiButton-contained') &&
-      cancel.classList.contains('MuiButton-text') && !dialog.querySelector('.MuiDialogContent-root button');
+      cancel.classList.contains('MuiButton-text') && !dialog.querySelector('.MuiDialogContent-root button[type=submit]');
   })()`), true, 'dialog footer actions retain native form association and secondary hierarchy');
   await keys('\uE00C');
   await wait(`!document.querySelector('[role=dialog]')`);
@@ -375,12 +375,13 @@ try {
   await evaluate(`(() => {
     const original = fetch;
     const inventory = {
-      nodes: [1, 2].map(id => ({ id, name: 'Fixture node ' + id, created_at: '', last_seen: null })),
+      nodes: [1, 2].map(id => ({ id, name: 'Fixture node ' + id, created_at: id === 1 ? '2025-01-02 00:00:00' : '2025-01-01T23:00:00-02:00',
+        last_seen: id === 1 ? new Date(Date.now() - 75_000).toISOString().replace('T', ' ').replace('Z', '123') : null })),
       meshes: [1, 2].map(id => ({ id, name: 'Fixture mesh ' + id, auto_wireguard: true, mtu: 1420, fec: id === 2, wireguard_family: id === 2 ? 'ipv6' : 'both' })),
       memberships: [{ node_id: 1, mesh_id: 1 }, { node_id: 2, mesh_id: 2 }], invites: [],
       tunnels: [{ id: 7, node_id_peer1: 2, node_id_peer2: 1, ipv6: false, mtu: 1420, intents: [],
         live_peer1: { peer_endpoint: '198.51.100.2:53123', local_bridge: false, last_handshake_ms: Date.now(), reported_at_ms: Date.now(), tx_bytes: '723', rx_bytes: '512' },
-        endpoint_peer1: '192.0.2.2:51820', endpoint_peer2: '192.0.2.1:51820', address_peer1: '10.20.0.2', address_peer2: '10.20.0.1' }],
+        endpoint_peer1: '192.0.2.2:51820', endpoint_peer2: '192.0.2.1:51820', address_peer1: '169.254.1.0', address_peer2: '169.254.1.1' }],
       l2tp_tunnels: [], l2tp_v2_tunnels: []
     };
     window.membershipFixture = { inventory, writes: [], restore: () => { window.fetch = original; } };
@@ -390,7 +391,7 @@ try {
         const body = JSON.parse(options.body);
         if (!['add_membership', 'remove_membership'].includes(body.action)) throw Error('Unexpected fixture action');
         window.membershipFixture.writes.push({ body, key: options.headers['Idempotency-Key'] });
-        if (body.action === 'add_membership') inventory.memberships.push({ node_id: body.node_id, mesh_id: body.mesh_id });
+        if (body.action === 'add_membership') inventory.memberships.push({ node_id: body.node_id, mesh_id: body.mesh_id, group: body.group });
         else inventory.memberships = inventory.memberships.filter(m => m.node_id !== body.node_id || m.mesh_id !== body.mesh_id);
         return Response.json({ committed: true, convergence: 'polling', affected_nodes: [body.node_id] });
       }
@@ -407,6 +408,11 @@ try {
     await evaluate(`(() => { const select = document.querySelector('select[name=${name}]'); select.value = '${value}'; select.form.requestSubmit(); })()`);
     await wait(`!document.querySelector('.pending') && !document.querySelector('[aria-busy=true]')`);
   }
+  const selectValue = (name, value, scope = '') => evaluate(`(() => {
+    const select = document.querySelector(${JSON.stringify(`${scope} select[name=${name}]`.trim())});
+    select.value = ${JSON.stringify(String(value))};
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
   async function remove() {
     await manage('Actions for node #1 in mesh #2', 'Remove node #1 from mesh #2');
     await wait(`!!document.querySelector('[role=dialog] #confirmation-warning')`);
@@ -422,11 +428,30 @@ try {
   await click('Refresh');
   await nav('Meshes');
   await wait(`document.querySelector('.inventory tbody')?.textContent.includes('Fixture mesh 2')`);
-  assert.equal(await evaluate(`Array.from(document.querySelectorAll('.inventory thead th')).map(c => c.textContent).join(',')`), 'Mesh,Auto WireGuard,Auto L2TP,Actions');
+  assert.equal(await evaluate(`Array.from(document.querySelectorAll('.inventory thead th')).map(c => c.textContent).join(',')`), 'Mesh,Auto WireGuard,Auto OpenVPN,OpenVPN endpoint family,Auto L2TP,Actions');
   assert.equal(await evaluate(`document.querySelector('.inventory tbody tr:first-child td').textContent.trim()`), 'MTU 1420 · IPv4 + IPv6');
   assert.equal(await evaluate(`document.querySelector('.inventory tbody tr:last-child td').textContent.trim()`), 'MTU 1420 · FEC enabled · IPv6');
   await nav('Nodes');
   await wait(`!!document.querySelector('[aria-label="Actions for node #1"]')`);
+  assert.equal(await evaluate(`document.querySelector('.inventory tbody time').textContent`), '1 minute ago');
+  const sortNode = label => evaluate(`Array.from(document.querySelectorAll('.inventory thead [role=button]')).find(button => button.textContent === ${JSON.stringify(label)}).click()`);
+  const firstNode = id => `document.querySelector('.inventory tbody tr:first-child [aria-label="Actions for node #${id}"]') !== null`;
+  await sortNode('Node');
+  await wait(firstNode(2));
+  await sortNode('Last seen');
+  await wait(firstNode(1));
+  await sortNode('Last seen');
+  await wait(firstNode(1));
+  assert.equal(await evaluate(`document.querySelector('.inventory thead th[aria-sort]').getAttribute('aria-sort')`), 'descending');
+  await sortNode('Created');
+  await wait(firstNode(1));
+  await sortNode('Created');
+  await wait(firstNode(2));
+  await sortNode('Node');
+  await wait(firstNode(1));
+  assert.equal(await evaluate(`document.querySelector('.inventory thead th:nth-child(3)').textContent`), 'Created');
+  assert.match(await evaluate(`document.querySelector('.inventory tbody time').getAttribute('datetime')`), /T.*Z$/);
+  assert.match(await evaluate(`document.querySelector('.inventory tbody tr:last-child').textContent`), /Not observed/);
   assert.equal(await evaluate(`document.querySelectorAll('nav button').length === 4 && !document.querySelector('nav').textContent.includes('Memberships')`), true);
   await manage('Actions for node #1', 'Manage memberships');
   await wait(`document.activeElement.tagName === 'H1' && document.activeElement.textContent === 'Memberships · Fixture node 1 · #1'`);
@@ -485,14 +510,31 @@ try {
   await wait(`!!document.querySelector('[role=dialog] form')`);
   assert.equal((await formData()).mtu, '1420');
   await closeTunnelDialog();
+  const assertTunnelEmpty = async protocol => {
+    await wait(`document.querySelector('[role=tabpanel] .empty')?.textContent === 'No ${protocol} tunnels recorded.'`);
+    assert.equal(await evaluate(`(() => {
+      const empty = document.querySelector('[role=tabpanel] .empty');
+      const style = getComputedStyle(empty);
+      return empty.previousElementSibling.matches('.MuiTableContainer-root') &&
+        empty.offsetTop === empty.previousElementSibling.offsetTop + empty.previousElementSibling.offsetHeight &&
+        style.textAlign === 'center' && style.paddingTop === '32px' && style.marginTop === '0px';
+    })()`), true, `${protocol} uses the shared empty-state layout`);
+  };
   for (const [version, modeLabel, wireguardOption] of [
     [3, 'Security mode', 'L2TP over WireGuard'],
     [2, 'L2TPv2 security mode', 'L2TPv2 over WireGuard'],
   ]) {
     await click(`L2TPv${version}`);
     assert.equal(await evaluate(`document.querySelector('[role=tabpanel]').getAttribute('aria-labelledby')`), `tunnel-tab-l2tpv${version}`);
+    await assertTunnelEmpty(`L2TPv${version}`);
     await click(`Add L2TPv${version} tunnel`);
     await wait(`!!document.querySelector('[role=dialog] form')`);
+    assert.equal(await evaluate(`(() => {
+      const form = document.querySelector('[role=dialog] form');
+      const input = form.elements.udp_port_peer1;
+      return !input.closest('details').open && !form.elements.endpoint_peer1.closest('details') &&
+        form.elements.accept_unencrypted.required;
+    })()`), true, 'generated settings start collapsed without hiding transport or the direct-mode acknowledgement');
     const defaults = await formData();
     for (const peer of [1, 2]) {
       const port = Number(defaults[`udp_port_peer${peer}`]);
@@ -506,25 +548,348 @@ try {
     assert.notEqual(defaults.udp_port_peer1, defaults.udp_port_peer2);
     if (version === 2) {
       assert.match(defaults.secret, /^[0-9a-f]{64}$/);
-      assert.match(defaults.address_peer1, /^10\.\d+\.\d+\.\d+$/);
-      assert.notEqual(defaults.address_peer1, defaults.address_peer2);
+      assert.equal(defaults.address_peer1, '');
+      assert.equal(defaults.address_peer2, '');
     }
     await choose(modeLabel, wireguardOption);
     await choose('Underlying WireGuard tunnel', '#7: Fixture node 2 · #2 / Fixture node 1 · #1');
     const underlay = await formData();
     assert.equal(underlay.node_id_peer1, '2');
     assert.equal(underlay.node_id_peer2, '1');
-    assert.equal(underlay.endpoint_peer1, '10.20.0.2');
-    assert.equal(underlay.endpoint_peer2, '10.20.0.1');
+    assert.equal(underlay.endpoint_peer1, undefined);
+    assert.equal(underlay.endpoint_peer2, undefined);
+    assert.equal(await evaluate(`document.querySelector('[role=dialog] form').checkValidity()`), true,
+      'generated values keep the form valid without opening the disclosure');
     if (version === 2) {
       assert.equal(underlay.address_peer1, defaults.address_peer1);
       assert.equal(underlay.address_peer2, defaults.address_peer2);
     }
+    await evaluate(`(() => {
+      const form = document.querySelector('[role=dialog] form');
+      form.querySelector('summary').click();
+      form.elements.udp_port_peer1.value = '0';
+      form.querySelector('summary').click();
+    })()`);
+    await click(`Create L2TPv${version} tunnel…`);
+    await wait(`!!document.querySelector('[role=dialog] details[open]')`);
+    assert.equal(await evaluate(`!!document.querySelector('#confirmation-warning')`), false,
+      'an invalid generated setting is revealed rather than submitted');
     await closeTunnelDialog();
   }
+  const pin = byte => Array(32).fill(byte).join(':');
+  const pinA = pin('aa'), pinB = pin('bb'), rotated = pin('cc');
+  await evaluate(`(() => {
+    const f = window.membershipFixture;
+    const capabilities = { wireguard: true, l2tp_v2: true, l2tp_v3: true, faketcp: true, fec: true, openvpn_dns: true };
+    f.inventory.server_features = { ...capabilities, openvpn: { role: 'controller' } };
+    [${JSON.stringify(pinA)}, ${JSON.stringify(pinB)}].forEach((fingerprint, i) => {
+      const node = f.inventory.nodes[i];
+      node.features = { ...capabilities, openvpn: { role: 'client', fingerprint } };
+      if (i === 0) {
+        node.client_version = '0.2.1-test';
+        node.openvpn_listener_ports = { ipv4: [52100, 52103], ipv6: [52101] };
+      }
+    });
+    const fetch = window.fetch;
+    window.fetch = async (path, options) => {
+      if (path === '/admin/actions') {
+        const body = JSON.parse(options.body);
+        if (body.action === 'create_auto_openvpn_tunnel') {
+          (f.openvpnAutoCreates ??= []).push(body);
+          const offset = body.force_duplicate ? 6 : 4;
+          (f.inventory.openvpn_tunnels ??= []).push({ id: body.force_duplicate ? 44 : 43,
+            listener_node_id: body.node_id_peer1, dialer_node_id: body.node_id_peer2,
+            listener_address: '169.254.1.' + offset, dialer_address: '169.254.1.' + (offset + 1),
+            listener_bind: null, endpoint: null, device: 'tun', mtu: body.mtu,
+            listener_fingerprint: null, dialer_fingerprint: null, endpoint_ipv6: body.ipv6,
+            mesh_managed: !body.force_duplicate, manual_auto: true, pending_endpoint: true });
+          return Response.json({ committed: true });
+        }
+        if (body.action === 'delete_openvpn_tunnel') {
+          (f.openvpnDeletes ??= []).push(body);
+          const rows = f.inventory.openvpn_tunnels;
+          const link = rows.find(link => link.id === body.id);
+          if (link.mesh_managed) link.manual_auto = false;
+          else f.inventory.openvpn_tunnels = rows.filter(link => link.id !== body.id);
+          return Response.json({ committed: true });
+        }
+        if (body.action === 'create_openvpn_tunnel') {
+          f.openvpnCreate = body;
+          f.inventory.openvpn_tunnels = [{ id: 42, listener_node_id: body.listener_node_id, dialer_node_id: body.dialer_node_id, ...body.link },
+            ...f.inventory.openvpn_tunnels.filter(link => link.id !== 42)];
+          return Response.json({ committed: true });
+        }
+        if (body.action === 'update_openvpn_pins') {
+          f.openvpnUpdate = body;
+          const link = f.inventory.openvpn_tunnels[0];
+          [link.listener_fingerprint, link.dialer_fingerprint] = body.fingerprints;
+          return Response.json({ committed: true });
+        }
+      }
+      return fetch(path, options);
+    };
+  })()`);
+  await click('Refresh');
+  await wait(`!!document.querySelector('#tunnel-tab-openvpn') && !document.querySelector('main[aria-busy=true]')`);
+  await nav('Nodes');
+  await wait(`document.querySelector('.inventory tbody')?.textContent.includes('0.2.1-test')`);
+  assert.deepEqual(JSON.parse(await evaluate(`JSON.stringify(Array.from(document.querySelectorAll('.inventory tbody tr:first-child .MuiChip-label'), chip => chip.textContent))`)), ['WireGuard', 'L2TPv2', 'L2TPv3', 'FakeTCP', 'FEC', 'OpenVPN']);
+  assert.match(await evaluate(`document.querySelector('.inventory tbody').textContent`), /Not reported/);
+  await nav('Tunnels');
+  await wait(`!!document.querySelector('#tunnel-tab-openvpn')`);
+  await click('OpenVPN');
+  await assertTunnelEmpty('OpenVPN');
+  await click('Add OpenVPN tunnel');
+  await wait(`!!document.querySelector('[role=dialog] form')`);
+  const autoDefaults = await formData();
+  assert.equal(autoDefaults.endpoint_family, 'ipv4');
+  assert.equal(autoDefaults.mtu, '1500');
+  assert.equal('force_duplicate' in autoDefaults, false);
+  assert.equal('listener_node_id' in autoDefaults, false);
+  assert.equal('bind_address' in autoDefaults, false);
+  await choose('Peer 1', 'Fixture node 1 · #1');
+  await choose('Peer 2', 'Fixture node 2 · #2');
+  await click('Create OpenVPN tunnel…');
+  await wait(`document.querySelector('#confirmation-warning')?.textContent.includes('Reuse a matching shareable link')`);
+  await click('Confirm');
+  const sharedOpenvpn = `Array.from(document.querySelectorAll('[role=tabpanel] tbody tr')).find(row => row.firstElementChild.textContent.startsWith('#43'))`;
+  await wait(`(${sharedOpenvpn})?.textContent.includes('Waiting for a reachable IPv4 endpoint') && !document.querySelector('main[aria-busy=true]')`);
+  assert.match(await evaluate(`(${sharedOpenvpn}).textContent`), /Mesh-managed.*Manual request.*Fixture node 1.*Fixture node 2.*Listener not assigned/s);
+  assert.equal(await evaluate(`(${sharedOpenvpn}).textContent.includes('Update certificate pins')`), false);
+  await click('Delete OpenVPN tunnel #43');
+  await wait(`document.querySelector('#confirmation-warning')?.textContent.includes('The mesh will continue to manage it')`);
+  await click('Confirm');
+  await wait(`(${sharedOpenvpn})?.textContent.includes('Mesh-managed') && !(${sharedOpenvpn}).textContent.includes('Manual request') && !document.querySelector('main[aria-busy=true]')`);
+  assert.equal(await evaluate(`!!document.querySelector('button[aria-label="Delete OpenVPN tunnel #43"]')`), false);
+  await click('Add OpenVPN tunnel');
+  await wait(`!!document.querySelector('[role=dialog] input[name=force_duplicate]')`);
+  await choose('Peer 1', 'Fixture node 1 · #1');
+  await choose('Peer 2', 'Fixture node 2 · #2');
+  await choose('Endpoint IP family', 'IPv6');
+  await evaluate(`document.querySelector('[role=dialog] input[name=force_duplicate]').click()`);
+  await fillOpenvpnField('mtu', '1450');
+  await click('Create OpenVPN tunnel…');
+  await wait(`document.querySelector('#confirmation-warning')?.textContent.includes('Create a separate link')`);
+  await click('Confirm');
+  await wait(`!!document.querySelector('button[aria-label="Delete OpenVPN tunnel #44"]') && !document.querySelector('main[aria-busy=true]')`);
+  assert.deepEqual(JSON.parse(await evaluate(`JSON.stringify(window.membershipFixture.openvpnAutoCreates)`)), [
+    { action: 'create_auto_openvpn_tunnel', node_id_peer1: 1, node_id_peer2: 2, ipv6: false, mtu: 1500, force_duplicate: false },
+    { action: 'create_auto_openvpn_tunnel', node_id_peer1: 1, node_id_peer2: 2, ipv6: true, mtu: 1450, force_duplicate: true },
+  ]);
+  await click('Delete OpenVPN tunnel #44');
+  await wait(`!!document.querySelector('#confirmation-warning')`);
+  await click('Confirm');
+  await wait(`!document.querySelector('button[aria-label="Delete OpenVPN tunnel #44"]') && !document.querySelector('main[aria-busy=true]')`);
+  assert.deepEqual(JSON.parse(await evaluate(`JSON.stringify(window.membershipFixture.openvpnDeletes)`)), [
+    { action: 'delete_openvpn_tunnel', id: 43 }, { action: 'delete_openvpn_tunnel', id: 44 },
+  ]);
+  async function chooseFixedOpenvpn() {
+    await wait(`!!document.querySelector('[role=dialog] input[name=force_duplicate]')`);
+    await choose('Connection mode', 'Advanced: fixed listener and endpoint');
+  }
+  await click('Add OpenVPN tunnel');
+  await chooseFixedOpenvpn();
+  assert.equal(await evaluate(`!!document.querySelector('[role=dialog] input[name*=fingerprint]')`), false);
+  await choose('Listener', 'Fixture node 1 · #1');
+  const portDefaults = await formData();
+  assert.deepEqual([portDefaults.bind_port, portDefaults.remote_port], ['52100', '52100']);
+  assert.deepEqual(JSON.parse(await evaluate(`(() => {
+    const input = document.querySelector('[role=dialog] input[name=bind_port]');
+    return JSON.stringify([input.min, input.max]);
+  })()`)), ['1', '65535']);
+  await choose('Dialer', 'Fixture node 2 · #2');
+  const { listener_address, dialer_address } = await formData();
+  assert.equal(listener_address, '169.254.1.2');
+  const [a, b, c, host] = listener_address.split('.').map(Number);
+  assert.equal(host % 2, 0);
+  assert.equal(dialer_address, `${a}.${b}.${c}.${host + 1}`);
+  async function fillOpenvpnField(name, value, scope = '[role=dialog]') {
+    await evaluate(`document.querySelector(${JSON.stringify(`${scope} input[name=${name}]`)}).focus()`);
+    await command('input.performActions', { context, actions: [{ type: 'key', id: 'keyboard', actions: [
+      { type: 'keyDown', value: '\uE009' }, { type: 'keyDown', value: 'a' },
+      { type: 'keyUp', value: 'a' }, { type: 'keyUp', value: '\uE009' },
+    ] }] });
+    await keys(value);
+  }
+  await fillOpenvpnField('bind_address', 'listener.example.com');
+  await fillOpenvpnField('remote_host', 'vpn.example.com');
+  await fillOpenvpnField('bind_port', '52100');
+  await fillOpenvpnField('remote_port', '15194');
+  await click('Create OpenVPN tunnel…');
+  await wait(`document.querySelector('[role=dialog] [role=alert]')?.textContent.includes('literal IP')`);
+  assert.equal(await evaluate(`!!document.querySelector('#confirmation-warning')`), false);
+  await fillOpenvpnField('bind_address', '0.0.0.0');
+  await fillOpenvpnField('bind_port', '65536');
+  assert.equal(await evaluate(`document.querySelector('[role=dialog] input[name=bind_port]').validity.rangeOverflow`), true);
+  await fillOpenvpnField('bind_port', '52100');
+  await choose('Listener', 'Fixture node 2 · #2');
+  const legacyPorts = await formData();
+  assert.deepEqual([legacyPorts.bind_port, legacyPorts.remote_port], ['', '15194']);
+  assert.equal(await evaluate(`document.querySelector('[role=dialog] input[name=bind_port]').disabled`), false);
+  await choose('Listener', 'Fixture node 1 · #1');
+  await click('Create OpenVPN tunnel…');
+  await wait(`!!document.querySelector('#confirmation-warning')`);
+  await click('Confirm');
+  await wait(`!!window.membershipFixture.openvpnCreate && document.querySelector('[role=tabpanel]').textContent.includes('#42')`);
+  const link = JSON.parse(await evaluate(`JSON.stringify(window.membershipFixture.openvpnCreate.link)`));
+  assert.deepEqual([link.listener_fingerprint, link.dialer_fingerprint], [pinA, pinB]);
+  assert.deepEqual([link.listener_address, link.dialer_address], [listener_address, dialer_address]);
+  assert.deepEqual([link.listener_bind, link.endpoint], ['0.0.0.0:52100', 'vpn.example.com:15194']);
+  await click('Add OpenVPN tunnel');
+  await chooseFixedOpenvpn();
+  const nextLink = await formData();
+  assert.notEqual(nextLink.listener_address, listener_address);
+  assert.notEqual(nextLink.dialer_address, dialer_address);
+  await choose('Listener', 'Fixture node 1 · #1');
+  await choose('Dialer', 'Fixture node 2 · #2');
+  const nextPorts = await formData();
+  assert.deepEqual([nextPorts.bind_port, nextPorts.remote_port], ['52103', '52103']);
+  await fillOpenvpnField('bind_address', '2001:db8::1');
+  const ipv6Ports = await formData();
+  assert.deepEqual([ipv6Ports.bind_port, ipv6Ports.remote_port], ['52101', '52101']);
+  await fillOpenvpnField('remote_host', '[2001:db8::2]');
+  await fillOpenvpnField('listener_address', '198.19.1.8');
+  await fillOpenvpnField('dialer_address', '198.19.1.9');
+  await fillOpenvpnField('mtu', '9000');
+  await click('Create OpenVPN tunnel…');
+  await wait(`!!document.querySelector('#confirmation-warning')`);
+  await click('Confirm');
+  await wait(`document.querySelector('[role=tabpanel]').textContent.includes('[2001:db8::2]:52101') && !document.querySelector('main[aria-busy=true]')`);
+  const ipv6Link = JSON.parse(await evaluate(`JSON.stringify(window.membershipFixture.openvpnCreate.link)`));
+  assert.deepEqual([ipv6Link.listener_bind, ipv6Link.endpoint], ['[2001:db8::1]:52101', '[2001:db8::2]:52101']);
+  assert.deepEqual([ipv6Link.listener_address, ipv6Link.dialer_address], ['198.19.1.8', '198.19.1.9']);
+  assert.equal(ipv6Link.mtu, 9000);
+  await evaluate(`window.membershipFixture.inventory.nodes[0].features.openvpn.fingerprint = ${JSON.stringify(rotated)}`);
+  await click('Refresh');
+  await wait(`document.querySelector('[role=tabpanel]').textContent.includes('still uses its saved pins') && !document.querySelector('main[aria-busy=true]')`);
+  await click('Update certificate pins…');
+  await wait(`!!document.querySelector('#confirmation-warning')`);
+  await click('Cancel');
+  await wait(`!document.querySelector('[role=dialog]')`);
+  assert.equal(await evaluate(`!!window.membershipFixture.openvpnUpdate`), false);
+  await click('Update certificate pins…');
+  await wait(`!!document.querySelector('#confirmation-warning')`);
+  await click('Confirm');
+  await wait(`!!window.membershipFixture.openvpnUpdate && !document.querySelector('[role=tabpanel]').textContent.includes('still uses its saved pins') && !document.querySelector('main[aria-busy=true]')`);
+  assert.deepEqual(JSON.parse(await evaluate(`JSON.stringify(window.membershipFixture.openvpnUpdate)`)), { action: 'update_openvpn_pins', id: 42, fingerprints: [rotated, pinB] });
+  console.log('PASS browser: automatic OpenVPN sharing, separate IPv6 requests and manual removal from mesh links; fixed TCP endpoints, /31 defaults and explicit pin rotation');
+  await evaluate(`window.membershipFixture.inventory.meshes.push({ id: 3, name: 'Fixture A/B', topology: 'bipartite', auto_wireguard: true, mtu: 1420, fec: false });`);
+  await click('Refresh');
+  await nav('Meshes');
+  await wait(`document.querySelector('.inventory tbody')?.textContent.includes('Fixture A/B')`);
+  await manage('Actions for mesh #3', 'Manage members');
+  await wait(`!!document.querySelector('select[name=node]')`);
+  await selectValue('node', 2);
+  const groupSelect = `document.querySelector('select[name=group]')`;
+  assert.equal(await evaluate(`${groupSelect}.form.checkValidity()`), false, 'A/B membership needs an explicit selection');
+  assert.match(await evaluate(`${groupSelect}.textContent`), /#3A.*#3B/s);
+  await selectValue('group', 'b');
+  await click('Add membership');
+  await wait(`document.querySelector('.inventory tbody')?.textContent.includes('#3B')`);
+  await nav('Nodes');
+  await manage('Actions for node #1', 'Manage memberships');
+  await wait(`!!document.querySelector('select[name=mesh]')`);
+  assert.match(await evaluate(`document.querySelector('select[name=mesh]').textContent`), /#3A.*#3B/s);
+  await add('mesh', '3:a');
+  await wait(`document.querySelector('.inventory tbody')?.textContent.includes('#3A')`);
+  assert.deepEqual(JSON.parse(await evaluate(`JSON.stringify(window.membershipFixture.writes.slice(-2).map(w => w.body))`)), [
+    { action: 'add_membership', mesh_id: 3, node_id: 2, group: 'b' },
+    { action: 'add_membership', mesh_id: 3, node_id: 1, group: 'a' },
+  ]);
+  await nav('Tunnels');
+  await evaluate(`(() => {
+    const f = window.membershipFixture;
+    f.savedTunnels = f.inventory.tunnels;
+    f.inventory.nodes.push({id: 3, name: 'Filter fixture', created_at: '', last_seen: null});
+    f.inventory.tunnels = Array.from({length: 2450}, (_, offset) => ({...f.savedTunnels[0], id: offset + 1, mtu: offset === 2449 ? 1280 : 1420,
+      node_id_peer1: offset === 2448 ? 3 : 2, node_id_peer2: offset === 2449 ? 3 : 1}));
+    f.savedOpenvpn = f.inventory.openvpn_tunnels;
+    f.inventory.openvpn_tunnels = Array.from({length: 26}, (_, offset) => ({...f.savedOpenvpn[0], id: 3000 + offset, dialer_node_id: offset === 25 ? 3 : 2}));
+    const l2tp = {node_id_peer1: 1, node_id_peer2: 2, endpoint_peer1: '192.0.2.1', endpoint_peer2: '192.0.2.2',
+      udp_port_peer1: 1701, udp_port_peer2: 1702, wireguard_tunnel_id: null, mtu: 1400};
+    f.inventory.l2tp_tunnels = Array.from({length: 26}, (_, offset) => ({...l2tp, id: 3100 + offset, construction: 'static',
+      session_id_peer1: 1, session_id_peer2: 2, cookie_peer1: '0123456789abcdef', cookie_peer2: '0123456789abcdef', security_mode: 'pure'}));
+    f.inventory.l2tp_v2_tunnels = Array.from({length: 26}, (_, offset) => ({...l2tp, id: 3200 + offset, address_peer1: '10.0.0.1', address_peer2: '10.0.0.2', node_id_peer1: offset === 25 ? 3 : 1}));
+  })()`);
+  await click('Refresh');
+  const pagedRows = count => `document.querySelectorAll('[role=tabpanel] tbody tr').length === ${count}`;
+  const firstTunnel = id => `document.querySelector('[role=tabpanel] tbody th')?.textContent.trim() === '#${id}'`;
+  await wait(`${pagedRows(25)} && ${firstTunnel(1)} && !document.querySelector('main[aria-busy=true]')`);
+  await selectValue('tunnel_mesh_filter', '3');
+  await wait(`document.querySelector('[role=tabpanel] .MuiTablePagination-displayedRows')?.textContent.endsWith('of ' + (2448).toLocaleString('en-US'))`);
+  await selectValue('tunnel_node_filter', '3');
+  await wait(`${pagedRows(0)} && document.querySelector('[role=tabpanel] .empty')?.textContent.includes('match the filters')`);
+  await click('L2TPv2');
+  await wait(`${pagedRows(0)} && document.querySelector('[role=tabpanel] .empty')?.textContent.includes('match the filters')`);
+  await selectValue('tunnel_node_filter', '');
+  await wait(pagedRows(25));
+  await click('WireGuard');
+  await selectValue('tunnel_mesh_filter', '');
+  await wait(`${pagedRows(25)} && ${firstTunnel(1)}`);
+  await click('Go to next page');
+  await wait(`${pagedRows(25)} && ${firstTunnel(26)}`);
+  await selectValue('tunnel_node_filter', '3');
+  await wait(`${pagedRows(2)} && ${firstTunnel(2449)} && !document.querySelector('[role=tabpanel] .MuiTablePagination-root')`);
+  await selectValue('tunnel_node_filter', '');
+  await wait(`${pagedRows(25)} && ${firstTunnel(1)}`);
+  await click('Go to last page');
+  await wait(`${pagedRows(25)} && ${firstTunnel(2426)}`);
+  const sortTunnel = label => evaluate(`Array.from(document.querySelectorAll('[role=tabpanel] thead [role=button]')).find(button => button.textContent === ${JSON.stringify(label)}).click()`);
+  await sortTunnel('Peers');
+  await wait(`${pagedRows(25)} && ${firstTunnel(2449)}`);
+  await sortTunnel('Peers');
+  await wait(`${pagedRows(25)} && ${firstTunnel(1)}`);
+  await sortTunnel('MTU');
+  await wait(`${pagedRows(25)} && ${firstTunnel(2450)}`);
+  await sortTunnel('MTU');
+  await wait(`${pagedRows(25)} && ${firstTunnel(1)}`);
+  await sortTunnel('Tunnel');
+  await sortTunnel('Tunnel');
+  await wait(`${pagedRows(25)} && ${firstTunnel(2450)}`);
+  await sortTunnel('Tunnel');
+  await wait(`${pagedRows(25)} && ${firstTunnel(1)}`);
+  await click('Go to last page');
+  await wait(firstTunnel(2426));
+  await evaluate(`window.membershipFixture.inventory.tunnels.length = 26`);
+  await click('Refresh');
+  await wait(`${pagedRows(1)} && ${firstTunnel(26)} && !document.querySelector('main[aria-busy=true]')`);
+  for (const [protocol, start] of [['L2TPv2', 3200], ['L2TPv3', 3100], ['OpenVPN', 3000]]) {
+    await click(protocol);
+    await wait(pagedRows(25));
+    await click('Go to next page');
+    await wait(pagedRows(1));
+    await sortTunnel(protocol === 'OpenVPN' ? 'Tunnel' : 'ID');
+    await wait(`${pagedRows(25)} && document.querySelector('[role=tabpanel] tbody tr:first-child').firstElementChild.textContent.startsWith('#${start + 25}')`);
+  }
+  await selectValue('tunnel_node_filter', '3');
+  await wait(`${pagedRows(1)} && ${firstTunnel(3025)}`);
+  await click('L2TPv3');
+  await wait(`${pagedRows(0)} && document.querySelector('[role=tabpanel] .empty')?.textContent === 'No L2TPv3 tunnels for this node.'`);
+  assert.equal(await evaluate(`document.querySelector('select[name=tunnel_node_filter]').value`), '3');
+  await click('L2TPv2');
+  await wait(`${pagedRows(1)} && document.querySelector('[role=tabpanel] tbody td')?.textContent === '#3225'`);
+  await selectValue('tunnel_node_filter', '');
+  await wait(pagedRows(25));
+  await selectValue('tunnel_node_filter', '3');
+  await wait(pagedRows(1));
+  await evaluate(`(() => {
+    const f = window.membershipFixture;
+    f.inventory.nodes = f.inventory.nodes.filter(node => node.id !== 3);
+    f.inventory.l2tp_v2_tunnels.pop();
+  })()`);
+  await click('Refresh');
+  await wait(`${pagedRows(25)} && document.querySelector('select[name=tunnel_node_filter]').value === '' && !document.querySelector('main[aria-busy=true]')`);
+  await evaluate(`(() => {
+    const f = window.membershipFixture;
+    f.inventory.tunnels = f.savedTunnels;
+    f.inventory.openvpn_tunnels = f.savedOpenvpn;
+    f.inventory.l2tp_tunnels = [];
+    f.inventory.l2tp_v2_tunnels = [];
+  })()`);
   await nav('Nodes');
   await wait(`!!document.querySelector('[aria-label="Actions for node #1"]')`);
   await manage('Actions for node #1', 'Manage memberships');
+  console.log('PASS browser: node sorting, endpoint filters across tunnel tabs, and pagination on 2450 WireGuard tunnels');
   await evaluate(`window.membershipFixture.inventory.nodes = window.membershipFixture.inventory.nodes.filter(n => n.id !== 1)`);
   await click('Refresh');
   await wait(`document.querySelector('.inventory')?.textContent.includes('This node is no longer available.')`);
@@ -532,8 +897,22 @@ try {
   await evaluate(`window.membershipFixture.restore(); delete window.membershipFixture`);
   console.log('PASS browser: scoped membership fixtures, remaining choices, add/remove bodies + keys, confirmations, back/focus, navigation reset, deleted selection');
   await click('Refresh');
+  await nav('Tunnels');
+  await assertTunnelEmpty('WireGuard');
   await nav('Meshes');
   await wait(`document.querySelector('[aria-label="Meshes inventory"]')?.textContent.includes('HTTPS smoke') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+  await manage('Actions for mesh #1', 'Edit mesh…');
+  await wait(`!!document.querySelector('[role=dialog] input[name=name]')`);
+  await evaluate(`document.querySelector('[role=dialog] input[name=name]').focus()`);
+  await keys('\uE010 draft');
+  assert.equal(await evaluate(`fetch('/admin/actions', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+    body: JSON.stringify({action:'create_mesh',name:'Live from another admin action',auto_wireguard:false,mtu:0}) }).then(r => r.status)`), 200);
+  await wait(`document.querySelector('[aria-label="Meshes inventory"]')?.textContent.includes('Live from another admin action')`);
+  assert.equal(await evaluate(`document.querySelector('[role=dialog] input[name=name]')?.value`), 'HTTPS smoke draft');
+  assert.equal(await evaluate(`document.activeElement.name`), 'name');
+  await click('Cancel');
+  await wait(`!document.querySelector('[role=dialog]')`);
+  console.log('PASS browser: live inventory changes appear without refresh or losing an open draft');
   await evaluate(`document.querySelector('input[name=name]').focus()`);
   await keys('Sharing smoke');
   await click('Create mesh');
@@ -571,7 +950,84 @@ try {
   await toggleMeshSetting('dedicated_wireguard');
   await click('Save');
   await wait(`(${sharingRow})?.textContent.includes('MTU 1421 · FEC enabled · FakeTCP enabled · IPv4 + IPv6') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
-  console.log('PASS browser: consolidated mesh settings, cancellation, and combined save');
+  await wait(`!document.querySelector('${dialog}')`);
+  const protocolTab = async (name) => {
+    const tab = `Array.from(document.querySelectorAll('${dialog} [role=tab]')).find(tab => tab.textContent.trim() === ${JSON.stringify(name)})`;
+    await evaluate(`(${tab}).click()`);
+    await wait(`(${tab})?.getAttribute('aria-selected') === 'true'`);
+  };
+  await editMesh();
+  await wait(`document.querySelector('${dialog} [role=tab][aria-selected=true]')?.textContent.trim() === 'WireGuard'`);
+  await selectValue('wireguard_family', 'ipv6', dialog);
+  await protocolTab('L2TP');
+  await toggleMeshSetting('auto_l2tp_v2');
+  await wait(`!!document.querySelector('${dialog} input[name=auto_l2tp_v2_mtu]')`);
+  await evaluate(`Array.from(document.querySelectorAll('${dialog} label')).find(l => l.textContent.startsWith('L2TPv2 MTU')).control.focus()`);
+  await keys('1350');
+  await tab();
+  await toggleMeshSetting('auto_l2tp_v3');
+  await protocolTab('WireGuard');
+  assert.equal(await evaluate(`document.querySelector('${dialog} select[name=wireguard_family]').value`), 'ipv6');
+  await click('Save');
+  await wait(`(${sharingRow})?.textContent.includes('IPv6') && (${sharingRow}).textContent.includes('L2TPv2 (MTU 1350) · L2TPv3') && !document.querySelector('${dialog}') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+  await editMesh();
+  await wait(`document.querySelector('${dialog} input[name=auto]')?.checked`);
+  await toggleMeshSetting('auto');
+  await protocolTab('L2TP');
+  assert.equal(await evaluate(`document.querySelector('${dialog} input[name=auto_l2tp_v2]').disabled`), true);
+  await click('Save');
+  await wait(`(${sharingRow})?.cells[1].textContent.trim() === 'Disabled' && (${sharingRow}).cells[4].textContent.trim() === 'Disabled' && !document.querySelector('${dialog}') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+  console.log('PASS browser: mesh protocol tabs, combined save, and WireGuard/L2TP disable');
+  await evaluate(`document.querySelector('input[name=name]').focus()`);
+  await keys('Cross-group smoke');
+  await selectValue('topology', 'bipartite');
+  await evaluate(`document.querySelector('.form-grid input[name=auto]').focus()`);
+  await keys(' ');
+  assert.equal(await evaluate(`document.querySelector('.form-grid input[name=auto_openvpn]').getAttribute('role')`), 'switch');
+  await evaluate(`document.querySelector('.form-grid input[name=auto_openvpn]').focus()`);
+  await keys(' ');
+  await selectValue('openvpn_family', 'ipv4');
+  assert.equal(await evaluate(`document.querySelector('.form-grid input[name=openvpn_mtu]').value`), '1500');
+  await fillOpenvpnField('openvpn_mtu', '9000', '.form-grid');
+  await click('Create A/B mesh group');
+  const abRow = `Array.from(document.querySelectorAll('.inventory tbody tr')).find(row => row.textContent.includes('Cross-group smoke'))`;
+  const autoOpenvpnCell = `(${abRow})?.cells[2]?.textContent.trim()`;
+  await wait(`(${abRow})?.textContent.includes('A/B mesh group') && ${autoOpenvpnCell} === 'Enabled · MTU 9000' && !document.querySelector('.pending') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+  assert.equal(await evaluate(`(${abRow}).cells[3].textContent.trim()`), 'IPv4 only');
+  assert.match(await evaluate(`(${sharingRow}).textContent`), /Full-mesh group/);
+  assert.equal(await evaluate(`(${abRow}).querySelector('td').textContent.trim()`), 'Disabled');
+  const meshId = await evaluate(`Number((${abRow}).querySelector('small').textContent.slice(1))`);
+  await manage(`Actions for mesh #${meshId}`, 'Edit mesh…');
+  await wait(`document.querySelector('${dialog} h2')?.textContent === 'Edit mesh #${meshId}'`);
+  await protocolTab('OpenVPN');
+  assert.equal(await evaluate(`document.querySelector('${dialog} input[name=auto_openvpn]')?.checked`), true);
+  assert.equal(await evaluate(`document.querySelector('${dialog} select[name=openvpn_family]').value`), 'ipv4');
+  assert.equal(await evaluate(`document.querySelector('${dialog} input[name=openvpn_mtu]').value`), '9000');
+  await fillOpenvpnField('openvpn_mtu', '4000');
+  await selectValue('openvpn_family', 'ipv6', dialog);
+  await click('Save');
+  await wait(`(${abRow}).cells[3].textContent.trim() === 'IPv6 only' && ${autoOpenvpnCell} === 'Enabled · MTU 4000' && !document.querySelector('${dialog}') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+  await manage(`Actions for mesh #${meshId}`, 'Edit mesh…');
+  await wait(`document.querySelector('${dialog} h2')?.textContent === 'Edit mesh #${meshId}'`);
+  await protocolTab('OpenVPN');
+  assert.equal(await evaluate(`document.querySelector('${dialog} select[name=openvpn_family]').value`), 'ipv6');
+  await selectValue('openvpn_family', 'both', dialog);
+  await click('Save');
+  await wait(`(${abRow}).cells[3].textContent.trim() === 'IPv4 + IPv6' && !document.querySelector('${dialog}') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+  await manage(`Actions for mesh #${meshId}`, 'Edit mesh…');
+  await wait(`document.querySelector('${dialog} h2')?.textContent === 'Edit mesh #${meshId}'`);
+  await protocolTab('OpenVPN');
+  await toggleMeshSetting('auto_openvpn');
+  await click('Save');
+  await wait(`${autoOpenvpnCell} === 'Disabled' && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+  console.log('PASS browser: Auto OpenVPN policy creation, IPv4/IPv6/dual-stack edits and disable');
+  await nav('Invites');
+  await wait(`!!document.querySelector('select[name=mesh]')`);
+  assert.equal(await evaluate(`document.querySelector('select[name=mesh] option[value="${meshId}:b"]').textContent.includes('#${meshId}B')`), true);
+  await selectValue('mesh', `${meshId}:b`);
+  await click('Create invite');
+  await wait(`document.querySelector('.inventory tbody')?.textContent.includes('#${meshId}B')`);
+  console.log('PASS browser: Full-mesh and A/B group types, A/B membership selectors in both views, and mesh-scoped invite ID with group suffix');
   await command('storage.setCookie', { cookie: { name: '__Host-cat4igp', value: { type: 'string', value: config.expired }, domain: 'localhost', path: '/', secure: true, httpOnly: true, sameSite: 'strict', expiry: Math.floor(Date.now()/1000)+900 } });
   assert.ok((await cookies())[0].value.value === config.expired, 'synthetic expired token was not retained');
   assert.equal(await evaluate(`fetch('/admin/me').then(r=>r.status)`), 401);

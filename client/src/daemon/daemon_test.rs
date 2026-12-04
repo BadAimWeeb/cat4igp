@@ -1,6 +1,23 @@
 use super::*;
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn openvpn_identity_is_generated_at_daemon_initialization() {
+    let directory = TempDir::new().unwrap();
+    let config = ClientConfig {
+        data_dir: directory.path().to_owned(),
+        openvpn: Some(crate::config::OpenvpnConfig { certificate: None, private_key: None }),
+        ..Default::default()
+    };
+    let daemon = Daemon::new(config.clone()).await.unwrap();
+    let material = || crate::tunnel::openvpn::identity::load(config.openvpn.as_ref().unwrap(), &config.data_dir).unwrap().pin;
+    let first = material();
+    drop(daemon);
+    let _restarted = Daemon::new(config.clone()).await.unwrap();
+    assert_eq!(material(), first);
+}
+
 #[tokio::test]
 async fn control_cache_preserves_ports_before_topology_restore() {
     use std::os::unix::fs::PermissionsExt;
@@ -32,7 +49,7 @@ async fn control_cache_preserves_ports_before_topology_restore() {
             created_at: 0, updated_at: 0,
             refresh_mode: Default::default(), refresh: Default::default(),
         }],
-        l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None,
+        l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new(),
     };
     // Reserve a non-first port: lowest-free allocation must not silently replace it.
     let first = daemon.memory.reserve_tunnel_port(99).await.unwrap();
@@ -691,7 +708,7 @@ async fn ignored_stale_push_does_not_prove_controller_contact() {
     server.topology_revision = 10;
     *daemon.server_config.lock().await = Some(server);
     daemon.apply_pushed_snapshot(TopologySnapshot {
-        node_id: 1, revision: 9, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None,
+        node_id: 1, revision: 9, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new(),
     }).await.unwrap();
     assert!(matches!(daemon.handle_status().await, DaemonResponse::Status { controller_snapshot_age_seconds: None, .. }));
 }

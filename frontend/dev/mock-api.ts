@@ -7,11 +7,15 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 // @ts-ignore -- native Node API, also supported by Bun
 import { Buffer } from "node:buffer";
 import type { Inventory } from "../src/api/inventory.ts";
+import { occupiedLinkAddresses, openvpnAddressPair } from "../src/api/openvpn.ts";
 
 const positive = (v: unknown): v is number =>
   Number.isSafeInteger(v) && (v as number) > 0;
 const uint = (v: unknown): v is number =>
   Number.isSafeInteger(v) && (v as number) >= 0;
+const openvpnMtu = (v: unknown): v is number =>
+  uint(v) && v >= 1280 && v <= 9000;
+const defaultOpenvpnMtu = 1500;
 const name = (v: unknown): v is string =>
   typeof v === "string" &&
   !!v.trim() &&
@@ -47,21 +51,43 @@ function fields(body: Record<string, unknown>, keys: string[]) {
   );
 }
 
+function normalizePin(value: unknown) {
+  if (typeof value !== "string" || !/^(?:[0-9a-f]{64}|(?:[0-9a-f]{2}:){31}[0-9a-f]{2})$/i.test(value)) return undefined;
+  return value.replaceAll(":", "").toLowerCase().match(/../g)!.join(":");
+}
+
+function reportedOpenvpnPins(listener: Inventory["nodes"][number], dialer: Inventory["nodes"][number]): [string, string] {
+  const first = listener.features?.openvpn, second = dialer.features?.openvpn;
+  if (first?.role !== "client" || second?.role !== "client") throw new Rejection(409, "Both nodes must report an OpenVPN certificate fingerprint");
+  const pins: [string, string] = [first.fingerprint, second.fingerprint];
+  requireValue(pins[0] !== pins[1], 409, "OpenVPN peers must use different certificates");
+  return pins;
+}
+
 export function createMockApi() {
   const now = Date.now();
+  const demoPin = (id: number) => Array(32).fill(id.toString(16).padStart(2, "0")).join(":");
   const inventory: Inventory = {
+    server_features: { wireguard: true, l2tp_v2: true, l2tp_v3: true, faketcp: true, fec: true, openvpn: { role: "controller" }, openvpn_dns: true },
     nodes: [1, 2, 3].map((id) => ({
       id,
       name: ["edge-london", "edge-tokyo", "lab-offline"][id - 1],
       created_at: stamp(),
       last_seen: id === 3 ? null : stamp(),
+      ...(id !== 3 ? { client_version: "0.2.1-demo", openvpn_listener_ports: { ipv4: [51820, 51822], ipv6: id === 2 ? [51820, 51822] : [] } } : {}),
+      features: { wireguard: true, l2tp_v2: true, l2tp_v3: true, faketcp: true, fec: true,
+        ...(id !== 3 ? {
+          openvpn: { role: "client" as const, fingerprint: demoPin(id) }, openvpn_dns: true,
+          openvpn_reachability: id === 1 ? { ipv4: { ip: "192.0.2.10", configured: true } }
+            : { ipv4: { ip: "198.51.100.20", configured: true }, ipv6: { ip: "2001:db8::20", configured: true } },
+        } : {}) },
     })),
     meshes: [
-      { id: 1, name: "Demo mesh", auto_wireguard: true, mtu: 1420, fec: false, faketcp: false },
+      { id: 1, name: "Demo mesh", topology: "full", auto_wireguard: true, auto_openvpn: false, mtu: 1420, fec: false, faketcp: false, wireguard_family: "ipv4" },
     ],
     memberships: [
-      { mesh_id: 1, node_id: 1 },
-      { mesh_id: 1, node_id: 2 },
+      { mesh_id: 1, node_id: 1, group: null },
+      { mesh_id: 1, node_id: 2, group: null },
     ],
     invites: [
       {
@@ -71,6 +97,7 @@ export function createMockApi() {
         used_count: 0,
         max_uses: 5,
         mesh_id: 1,
+        group: null,
       },
     ],
     tunnels: [
@@ -103,8 +130,44 @@ export function createMockApi() {
     ],
     l2tp_tunnels: [],
     l2tp_v2_tunnels: [],
+    openvpn_tunnels: [],
   };
   const sessions = new Map<string, number>();
+  const streams = new Map<ServerResponse, string>();
+  const revokeSession = (token: string) => {
+    sessions.delete(token);
+    for (const [stream, subscriber] of streams) {
+      if (subscriber !== token) continue;
+      streams.delete(stream);
+      stream.end("event: session-expired\ndata: {}\n\n");
+    }
+  };
+  const pruneSessions = () => {
+    const now = Date.now();
+    for (const [token, expiry] of sessions)
+      if (expiry <= now) revokeSession(token);
+  };
+  const publishInventory = () => {
+    pruneSessions();
+    for (const stream of streams.keys())
+      if (!stream.write("event: inventory\ndata: {}\n\n")) stream.destroy();
+  };
+  const streamInventory = (res: ServerResponse, token: string) => {
+    const timeout = setTimeout(
+      () => revokeSession(token),
+      sessions.get(token)! - Date.now(),
+    );
+    streams.set(res, token);
+    res.once("close", () => {
+      streams.delete(res);
+      clearTimeout(timeout);
+    });
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-store",
+    });
+    res.flushHeaders();
+  };
   const receipts = new Map<string, Receipt>();
   let meshId = 2,
     inviteId = 2, tunnelId = 2;
@@ -121,6 +184,15 @@ export function createMockApi() {
     requireValue(m, 404, "Mesh not found");
     return m!;
   };
+  // A/B meshes require group "a" or "b"; full meshes accept no group (absent or null).
+  const meshGroup = (m: Inventory["meshes"][number], group: unknown) => {
+    if (m.topology === "bipartite") {
+      requireValue(group === "a" || group === "b", 400, "A/B mesh requires group a or b");
+      return group as "a" | "b";
+    }
+    requireValue(group === undefined || group === null, 400, "Full mesh does not have groups");
+    return null;
+  };
   const prune = () => {
     inventory.tunnels = inventory.tunnels.filter((t) => t.intents.length);
     const parentExists = (id?: number | null) => id == null || inventory.tunnels.some(t => t.id === id);
@@ -128,18 +200,234 @@ export function createMockApi() {
     inventory.l2tp_v2_tunnels = inventory.l2tp_v2_tunnels.filter(t => parentExists(t.wireguard_tunnel_id));
   };
 
+  type Mesh = Inventory["meshes"][number];
+  type Wireguard = Inventory["tunnels"][number];
+  const ownsWireguard = (t: Wireguard, id: number) => t.intents.some(i => i.kind === "mesh" && i.mesh_id === id);
+  const shareableWireguard = (a: number, b: number, ipv6: boolean, mtu: number, faketcp = false) =>
+    inventory.tunnels.find(t => t.ipv6 === ipv6 && t.mtu === mtu && (!faketcp || t.refresh_mode !== "proxy") &&
+      ((t.node_id_peer1 === a && t.node_id_peer2 === b) || (t.node_id_peer1 === b && t.node_id_peer2 === a)) &&
+      !t.intents.some(i => i.kind === "mesh" && inventory.meshes.some(owner => owner.id === i.mesh_id && owner.dedicated_wireguard)));
+  const notePeers = (t: Wireguard, affected: Set<number>) => {
+    affected.add(t.node_id_peer1);
+    affected.add(t.node_id_peer2);
+  };
+  const detachWireguard = (t: Wireguard, meshId: number, affected: Set<number>) => {
+    t.intents = t.intents.filter(i => i.kind !== "mesh" || i.mesh_id !== meshId);
+    notePeers(t, affected);
+  };
+  const includesFamily = (family: Mesh["wireguard_family"], ipv6: boolean) =>
+    family == null || family === "both" || family === (ipv6 ? "ipv6" : "ipv4");
+
+  function applyMeshWireguard(
+    policy: Pick<Mesh, "id" | "mtu" | "dedicated_wireguard" | "faketcp">,
+    requested: { a: number; b: number; ipv6: boolean; old?: Wireguard }[],
+    affected: Set<number>,
+  ) {
+    if (!requested.length) return;
+    const { id, mtu, dedicated_wireguard: dedicated, faketcp } = policy;
+    const originalCount = inventory.tunnels.length;
+    const originalId = tunnelId;
+    const replacements: { old?: Wireguard; link: Wireguard }[] = [];
+    try {
+      for (const { a, b, ipv6, old } of requested) {
+        let link = dedicated ? undefined : shareableWireguard(a, b, ipv6, mtu, faketcp);
+        if (!link && old && !dedicated && old.mtu === mtu && !(faketcp && old.refresh_mode === "proxy")) continue;
+        if (!link) {
+          const pair = openvpnAddressPair(inventory);
+          if (!pair) throw new Rejection(409, "Shared link-local pool exhausted");
+          link = { id: tunnelId++, mtu, ipv6, node_id_peer1: a, node_id_peer2: b,
+            address_peer1: pair[0], address_peer2: pair[1], intents: [] };
+          inventory.tunnels.push(link);
+        }
+        if (link !== old) replacements.push({ old, link });
+      }
+    } catch (error) {
+      inventory.tunnels.length = originalCount;
+      tunnelId = originalId;
+      throw error;
+    }
+    for (const { old, link } of replacements) {
+      if (!ownsWireguard(link, id)) link.intents.push({ kind: "mesh", mesh_id: id });
+      if (old) detachWireguard(old, id, affected);
+      notePeers(link, affected);
+    }
+  }
+
+  function meshPairs(m: Mesh, families: boolean[], joining?: Inventory["memberships"][number]) {
+    const pairs: { a: number; b: number; ipv6: boolean }[] = [];
+    if (!families.length) return pairs;
+    const members = inventory.memberships.filter(member => member.mesh_id === m.id);
+    for (const a of joining ? [joining] : members) {
+      for (const b of members) {
+        if (a.node_id === b.node_id || (!joining && a.node_id > b.node_id) || (m.topology === "bipartite" && a.group === b.group)) continue;
+        for (const ipv6 of families) {
+          if (!inventory.tunnels.some(t => t.ipv6 === ipv6 && ownsWireguard(t, m.id) &&
+            ((t.node_id_peer1 === a.node_id && t.node_id_peer2 === b.node_id) || (t.node_id_peer1 === b.node_id && t.node_id_peer2 === a.node_id)))) {
+            pairs.push({ a: a.node_id, b: b.node_id, ipv6 });
+          }
+        }
+      }
+    }
+    return pairs;
+  }
+
+  const tcpManagedLinks = new Set<number>();
+  const dedicatedOpenvpn = new Set<number>();
+
+  function reconcileOpenvpn(affected: Set<number>) {
+    type Family = "ipv4" | "ipv6";
+    const families = ["ipv4", "ipv6"] as const;
+    const pairKey = (a: number, b: number, family: Family) => `${Math.min(a, b)}:${Math.max(a, b)}:${family}`;
+    const pairs = new Map<string, { ids: [number, number]; family: Family; mtu: number }>();
+    for (const mesh of inventory.meshes) {
+      if (!mesh.auto_openvpn) continue;
+      const mtu = mesh.openvpn_mtu ?? defaultOpenvpnMtu;
+      const members = inventory.memberships.filter(m => m.mesh_id === mesh.id);
+      for (const a of members) {
+        for (const b of members) {
+          if (a.node_id >= b.node_id || (mesh.topology === "bipartite" && a.group === b.group)) continue;
+          for (const family of families) {
+            if ((mesh.openvpn_family ?? "both") === "both" || mesh.openvpn_family === family) {
+              const key = pairKey(a.node_id, b.node_id, family);
+              const pair = pairs.get(key);
+              if (pair) pair.mtu = Math.min(pair.mtu, mtu);
+              else pairs.set(key, { ids: [a.node_id, b.node_id], family, mtu });
+            }
+          }
+        }
+      }
+    }
+
+    const managed = new Map<string, NonNullable<Inventory["openvpn_tunnels"]>[number]>();
+    const tunnels = inventory.openvpn_tunnels = inventory.openvpn_tunnels!.filter(t => {
+      if (!t.mesh_managed) return true;
+      const key = pairKey(t.listener_node_id, t.dialer_node_id, (t.endpoint_ipv6 ?? t.listener_bind?.startsWith("[")) ? "ipv6" : "ipv4");
+      if (pairs.has(key) && (!t.manual_auto || pairs.get(key)?.mtu === t.mtu)) {
+        managed.set(key, t);
+        return true;
+      }
+      if (t.manual_auto) { t.mesh_managed = false; return true; }
+      tcpManagedLinks.delete(t.id);
+      affected.add(t.listener_node_id);
+      affected.add(t.dialer_node_id);
+      return false;
+    });
+    for (const t of tunnels) {
+      if (!t.manual_auto || t.mesh_managed) continue;
+      const family = t.endpoint_ipv6 ? "ipv6" : "ipv4";
+      const ids: [number, number] = [Math.min(t.listener_node_id, t.dialer_node_id), Math.max(t.listener_node_id, t.dialer_node_id)];
+      const key = pairKey(...ids, family);
+      const mesh = pairs.get(key);
+      if (!dedicatedOpenvpn.has(t.id) && mesh?.mtu === t.mtu && !managed.has(key)) {
+        t.mesh_managed = true;
+        managed.set(key, t);
+      } else {
+        pairs.set(`manual:${t.id}`, { ids, family, mtu: t.mtu });
+        managed.set(`manual:${t.id}`, t);
+      }
+    }
+
+    for (const [key, { ids, family, mtu }] of pairs) {
+      const ipv6 = family === "ipv6";
+      const peers = ids.map(id => node(id));
+      const [first, second] = peers.map(n => n.features?.openvpn);
+      const existing = managed.get(key);
+      if (existing && existing.mtu !== mtu) {
+        existing.mtu = mtu;
+        ids.forEach(id => affected.add(id));
+      }
+      const pending = () => {
+        if (existing && !existing.pending_endpoint) {
+          existing.pending_endpoint = true;
+          ids.forEach(id => affected.add(id));
+        }
+      };
+      if (first?.role !== "client" || second?.role !== "client" || first.fingerprint === second.fingerprint) {
+        pending();
+        continue;
+      }
+      const candidates = peers.flatMap((n, side) => {
+        const reported = n.openvpn_listener_ports;
+        const occupied = new Set(tunnels.filter(t => t !== existing && t.listener_node_id === n.id)
+          .map(t => Number(t.listener_bind?.split(":").at(-1))));
+        const currentPort = existing?.listener_node_id === n.id && existing.listener_bind ? Number(existing.listener_bind.split(":").at(-1)) : undefined;
+        const available = (port: number) => !occupied.has(port) && !reported?.unavailable?.includes(port);
+        const currentAvailable = currentPort !== undefined && available(currentPort);
+        const directPort = currentAvailable && (!existing?.pending_endpoint || reported?.[family]?.includes(currentPort))
+          ? currentPort : reported?.[family]?.find(available);
+        const address = n.features?.openvpn_reachability?.[family];
+        const direct = address && directPort !== undefined
+          ? [{ side, port: directPort, endpoint: `${ipv6 ? `[${address.ip}]` : address.ip}:${directPort}`, priority: address.configured ? 0 : 2 }]
+          : [];
+        const tcp = (reported?.[ipv6 ? "tcp_ipv6" : "tcp_ipv4"] ?? [])
+          .filter(offer => available(offer.local_port) &&
+            (reported?.[family]?.includes(offer.local_port) || (currentAvailable && !existing?.pending_endpoint && offer.local_port === currentPort)))
+          .map(offer => ({ side, port: offer.local_port, endpoint: offer.endpoint, priority: 1 }));
+        if (currentAvailable && existing?.endpoint && !existing.pending_endpoint && tcpManagedLinks.has(existing.id)) {
+          tcp.unshift({ side, port: currentPort, endpoint: existing.endpoint, priority: 1 });
+        }
+        return [...direct, ...tcp].map(candidate => ({ ...candidate,
+          current: candidate.port === currentPort && candidate.endpoint === existing?.endpoint }));
+      });
+      candidates.sort((a, b) => a.priority - b.priority || Number(b.current) - Number(a.current) || a.side - b.side);
+      const candidate = candidates[0];
+      if (!candidate) { pending(); continue; }
+      const { side, endpoint, port, priority } = candidate;
+      const listener_bind = `${ipv6 ? "[::]" : "0.0.0.0"}:${port}`;
+      if (existing) {
+        if (priority === 1) tcpManagedLinks.add(existing.id);
+        else tcpManagedLinks.delete(existing.id);
+        if (candidate.current && !existing.pending_endpoint) continue;
+      }
+      const listener_node_id = ids[side], dialer_node_id = ids[1 - side];
+      if (existing) {
+        const pins = [first.fingerprint, second.fingerprint];
+        if (existing.listener_node_id !== listener_node_id) {
+          [existing.listener_address, existing.dialer_address] = [existing.dialer_address, existing.listener_address];
+          [existing.listener_fingerprint, existing.dialer_fingerprint] = [existing.dialer_fingerprint, existing.listener_fingerprint];
+        }
+        existing.listener_fingerprint ??= pins[side];
+        existing.dialer_fingerprint ??= pins[1 - side];
+        Object.assign(existing, { listener_node_id, dialer_node_id, listener_bind, endpoint, pending_endpoint: false });
+      } else {
+        const addresses = openvpnAddressPair(inventory);
+        if (!addresses) continue;
+        const pins = [first.fingerprint, second.fingerprint];
+        const id = tunnelId++;
+        if (priority === 1) tcpManagedLinks.add(id);
+        tunnels.push({ id, listener_node_id, dialer_node_id, listener_bind, endpoint,
+          device: "tun", mtu, listener_address: addresses[0], dialer_address: addresses[1],
+          listener_fingerprint: pins[side], dialer_fingerprint: pins[1 - side], mesh_managed: true });
+      }
+      affected.add(listener_node_id);
+      affected.add(dialer_node_id);
+    }
+  }
+
+  function automaticOuter(body: Record<string, unknown>) {
+    if (body.endpoint_peer1 !== "" || body.endpoint_peer2 !== "" || body.wireguard_tunnel_id == null) return;
+    const link = inventory.tunnels.find(t => t.id === body.wireguard_tunnel_id);
+    if (!link) return;
+    const pair = link.address_peer1 && link.address_peer2 ? [link.address_peer1, link.address_peer2] : openvpnAddressPair(inventory);
+    if (!pair) throw new Rejection(409, "Tunnel IPv4 address pool exhausted");
+    [link.address_peer1, link.address_peer2] = pair;
+    [body.endpoint_peer1, body.endpoint_peer2] = link.node_id_peer1 === body.node_id_peer1 ? pair : [...pair].reverse();
+  }
+
   function mutate(
     path: string,
     b: Record<string, unknown>,
   ): Record<string, unknown> {
     if (path === "/admin/invites") {
-      fields(b, ["expires_at", "max_uses", "join_mesh"]);
+      fields(b, ["expires_at", "max_uses", "join_mesh", ...(Object.hasOwn(b, "group") ? ["group"] : [])]);
       requireValue(
         b.expires_at === null ||
           (positive(b.expires_at) && b.expires_at > Date.now()),
       );
       requireValue(b.max_uses === null || positive(b.max_uses));
-      if (b.join_mesh !== null) mesh(b.join_mesh);
+      const group = b.join_mesh === null
+        ? (requireValue(b.group == null, 400, "Group requires a mesh"), null)
+        : meshGroup(mesh(b.join_mesh), b.group);
       inventory.invites.push({
         id: inviteId++,
         created_at: stamp(),
@@ -149,6 +437,7 @@ export function createMockApi() {
             : new Date(b.expires_at as number).toISOString(),
         max_uses: b.max_uses as number | null,
         mesh_id: b.join_mesh as number | null,
+        group: group,
         used_count: 0,
       });
       return {
@@ -158,10 +447,98 @@ export function createMockApi() {
     }
     const affected = new Set<number>();
     switch (b.action) {
+      case "create_auto_openvpn_tunnel": {
+        fields(b, ["action", "node_id_peer1", "node_id_peer2", "ipv6", "mtu", ...(Object.hasOwn(b, "force_duplicate") ? ["force_duplicate"] : [])]);
+        const first = node(b.node_id_peer1), second = node(b.node_id_peer2);
+        const mtu = b.mtu;
+        requireValue(first.id !== second.id && typeof b.ipv6 === "boolean" && openvpnMtu(mtu));
+        const ids = [first.id, second.id].sort((a, z) => a - z);
+        const existing = !b.force_duplicate && inventory.openvpn_tunnels!.find(t =>
+          (t.mesh_managed || t.manual_auto) && !dedicatedOpenvpn.has(t.id) && t.mtu === mtu && ids.includes(t.listener_node_id) && ids.includes(t.dialer_node_id) &&
+          !!(t.endpoint_ipv6 ?? t.listener_bind?.startsWith("[")) === b.ipv6);
+        if (existing) existing.manual_auto = true;
+        else {
+          const pair = openvpnAddressPair(inventory);
+          if (!pair) throw new Rejection(409, "Tunnel IPv4 address pool exhausted");
+          const id = tunnelId++;
+          if (b.force_duplicate) dedicatedOpenvpn.add(id);
+          inventory.openvpn_tunnels!.push({ id, listener_node_id: ids[0], dialer_node_id: ids[1], mtu: mtu as number, endpoint_ipv6: b.ipv6 as boolean,
+            listener_address: pair[0], dialer_address: pair[1], listener_bind: null, endpoint: null, device: "tun",
+            listener_fingerprint: null, dialer_fingerprint: null, manual_auto: true, pending_endpoint: true });
+        }
+        reconcileOpenvpn(affected);
+        break;
+      }
+      case "create_openvpn_tunnel": {
+        fields(b, ["action", "listener_node_id", "dialer_node_id", "link"]);
+        const listener = node(b.listener_node_id), dialer = node(b.dialer_node_id);
+        requireValue(listener.id !== dialer.id);
+        requireValue(b.link && typeof b.link === "object" && !Array.isArray(b.link), 400, "Invalid OpenVPN link");
+        const link = b.link as Record<string, unknown>;
+        const pinFields = ["listener_fingerprint", "dialer_fingerprint"];
+        fields(link, ["listener_bind", "endpoint", "device", "listener_address", "dialer_address", "mtu", ...pinFields.filter(key => Object.hasOwn(link, key))]);
+        requireValue([link.listener_bind, link.endpoint, link.listener_address, link.dialer_address].every(v => typeof v === "string" && v.length > 0));
+        const listenerPort = /:(\d+)$/.exec(link.listener_bind as string)?.[1];
+        const remotePort = /:(\d+)$/.exec(link.endpoint as string)?.[1];
+        const port = Number(listenerPort);
+        requireValue([port, Number(remotePort)].every(value => Number.isInteger(value) && value >= 1 && value <= 65535), 400, "Invalid OpenVPN TCP port");
+        requireValue(!inventory.openvpn_tunnels!.some(t => t.listener_node_id === listener.id && Number(t.listener_bind?.split(":").at(-1)) === port), 409, "OpenVPN listener TCP port is already allocated on this node");
+        const addresses = [link.listener_address, link.dialer_address];
+        if (addresses.some(ip => String(ip).startsWith("169.254."))) {
+          const used = occupiedLinkAddresses(inventory);
+          requireValue(!addresses.some(ip => used.has(String(ip))), 409, "OpenVPN link address pair is already reserved in the shared link-local pool");
+        }
+        requireValue(!inventory.openvpn_tunnels!.some(t =>
+          [t.listener_node_id, t.dialer_node_id].some(id => id === listener.id || id === dialer.id) &&
+          (addresses.includes(t.listener_address) || addresses.includes(t.dialer_address))), 409, "OpenVPN link address pair is already used on this node");
+        const pins = reportedOpenvpnPins(listener, dialer);
+        requireValue(pinFields.every((key, i) => link[key] == null || normalizePin(link[key]) === pins[i]), 409, "Reported OpenVPN fingerprints changed");
+        requireValue(link.device === "tun" || link.device === "tap");
+        requireValue(openvpnMtu(link.mtu));
+        inventory.openvpn_tunnels!.push({ id: tunnelId++, listener_node_id: listener.id, dialer_node_id: dialer.id,
+          listener_bind: link.listener_bind as string, endpoint: link.endpoint as string, device: link.device as "tun" | "tap",
+          listener_address: link.listener_address as string, dialer_address: link.dialer_address as string, mtu: link.mtu as number,
+          listener_fingerprint: pins[0], dialer_fingerprint: pins[1] });
+        affected.add(listener.id); affected.add(dialer.id);
+        break;
+      }
+      case "update_openvpn_pins": {
+        fields(b, ["action", "id", "fingerprints"]);
+        const link = inventory.openvpn_tunnels!.find(t => t.id === b.id);
+        if (!link) throw new Rejection(404, "OpenVPN tunnel not found");
+        const pins = reportedOpenvpnPins(node(link.listener_node_id), node(link.dialer_node_id));
+        const expected = b.fingerprints;
+        requireValue(Array.isArray(expected) && expected.length === 2 && expected.every((p, i) => normalizePin(p) === pins[i]), 409, "Reported OpenVPN fingerprints changed");
+        if (link.listener_fingerprint !== pins[0]) affected.add(link.dialer_node_id);
+        if (link.dialer_fingerprint !== pins[1]) affected.add(link.listener_node_id);
+        [link.listener_fingerprint, link.dialer_fingerprint] = pins;
+        break;
+      }
+      case "delete_openvpn_tunnel": {
+        fields(b, ["action", "id"]);
+        const link = inventory.openvpn_tunnels!.find(t => t.id === b.id);
+        if (!link) throw new Rejection(404, "OpenVPN tunnel not found");
+        requireValue(!link.mesh_managed || link.manual_auto, 409, "Mesh-managed OpenVPN tunnels are removed by changing mesh policy or membership");
+        if (link.mesh_managed) link.manual_auto = false;
+        else {
+          inventory.openvpn_tunnels = inventory.openvpn_tunnels!.filter(t => t !== link);
+          dedicatedOpenvpn.delete(link.id);
+          tcpManagedLinks.delete(link.id);
+        }
+        affected.add(link.listener_node_id); affected.add(link.dialer_node_id);
+        reconcileOpenvpn(affected);
+        break;
+      }
       case "create_l2tp_v2_tunnel": {
         fields(b, ["action", "node_id_peer1", "node_id_peer2", "endpoint_peer1", "endpoint_peer2", "udp_port_peer1", "udp_port_peer2", "address_peer1", "address_peer2", "secret", "mtu", ...(Object.hasOwn(b, "wireguard_tunnel_id") ? ["wireguard_tunnel_id"] : [])]);
         node(b.node_id_peer1); node(b.node_id_peer2);
         requireValue(b.node_id_peer1 !== b.node_id_peer2);
+        automaticOuter(b);
+        if (b.address_peer1 === "" && b.address_peer2 === "") {
+          const pair = openvpnAddressPair(inventory);
+          if (!pair) throw new Rejection(409, "Tunnel IPv4 address pool exhausted");
+          [b.address_peer1, b.address_peer2] = pair;
+        }
         for (const key of ["endpoint_peer1", "endpoint_peer2", "address_peer1", "address_peer2"]) requireValue(typeof b[key] === "string" && (b[key] as string).length > 0);
         for (const key of ["udp_port_peer1", "udp_port_peer2"]) requireValue(positive(b[key]) && (b[key] as number) <= 65535);
         requireValue(typeof b.secret === "string" && /^[0-9a-f]{32,128}$/.test(b.secret));
@@ -182,6 +559,7 @@ export function createMockApi() {
         fields(b, ["action", "node_id_peer1", "node_id_peer2", "endpoint_peer1", "endpoint_peer2", "udp_port_peer1", "udp_port_peer2", "session_id_peer1", "session_id_peer2", "cookie_peer1", "cookie_peer2", "security_mode", "wireguard_tunnel_id", "mtu"]);
         node(b.node_id_peer1); node(b.node_id_peer2);
         requireValue(b.node_id_peer1 !== b.node_id_peer2);
+        automaticOuter(b);
         for (const key of ["endpoint_peer1", "endpoint_peer2"]) requireValue(typeof b[key] === "string" && (b[key] as string).length > 0 && (b[key] as string).length <= 45);
         for (const key of ["udp_port_peer1", "udp_port_peer2"]) requireValue(positive(b[key]) && (b[key] as number) <= 65535);
         for (const key of ["session_id_peer1", "session_id_peer2"]) requireValue(positive(b[key]) && (b[key] as number) <= 4294967295);
@@ -236,12 +614,18 @@ export function createMockApi() {
         if (!Object.hasOwn(b, "faketcp")) b.faketcp = false;
         if (!Object.hasOwn(b, "auto_l2tp_v2")) b.auto_l2tp_v2 = false;
         if (!Object.hasOwn(b, "auto_l2tp_v3")) b.auto_l2tp_v3 = false;
+        if (!Object.hasOwn(b, "auto_openvpn")) b.auto_openvpn = false;
         fields(b, [
-          "action", "name", "auto_wireguard", "auto_l2tp_v2", "auto_l2tp_v3", "mtu", "fec", "faketcp",
-          ...(Object.hasOwn(b, "wireguard_family") ? ["wireguard_family"] : []),
+          "action", "name", "auto_wireguard", "auto_openvpn", "auto_l2tp_v2", "auto_l2tp_v3", "mtu", "fec", "faketcp",
+          ...["wireguard_family", "openvpn_family", "openvpn_mtu"].filter(key => Object.hasOwn(b, key)),
           ...(Object.hasOwn(b, "dedicated_wireguard") ? ["dedicated_wireguard"] : []),
-          ...["auto_l2tp_v2_mtu", "auto_l2tp_v3_mtu"].filter(key => Object.hasOwn(b, key)),
+          ...["auto_l2tp_v2_mtu", "auto_l2tp_v3_mtu", "topology"].filter(key => Object.hasOwn(b, key)),
         ]);
+        requireValue(b.topology === undefined || b.topology === "full" || b.topology === "bipartite", 400, "Invalid mesh topology");
+        requireValue(typeof b.auto_openvpn === "boolean", 400, "Invalid Auto OpenVPN policy");
+        requireValue(!Object.hasOwn(b, "openvpn_family") || (b.auto_openvpn &&
+          (b.openvpn_family === "ipv4" || b.openvpn_family === "ipv6" || b.openvpn_family === "both")), 400, "Invalid Auto OpenVPN family");
+        requireValue(!Object.hasOwn(b, "openvpn_mtu") || (b.auto_openvpn && openvpnMtu(b.openvpn_mtu)), 400, "Invalid Auto OpenVPN MTU");
         requireValue(
           name(b.name) &&
             typeof b.auto_wireguard === "boolean" &&
@@ -263,7 +647,13 @@ export function createMockApi() {
         inventory.meshes.push({
           id,
           name: b.name as string,
+          topology: (b.topology ?? "full") as "full" | "bipartite",
           auto_wireguard: b.auto_wireguard as boolean,
+          auto_openvpn: b.auto_openvpn as boolean,
+          ...(b.auto_openvpn ? {
+            openvpn_family: (b.openvpn_family ?? "both") as Mesh["openvpn_family"],
+            openvpn_mtu: (b.openvpn_mtu as number | undefined) ?? defaultOpenvpnMtu,
+          } : {}),
           dedicated_wireguard: b.dedicated_wireguard === true,
           auto_l2tp_v2: b.auto_l2tp_v2 as boolean,
           auto_l2tp_v3: b.auto_l2tp_v3 as boolean,
@@ -282,77 +672,104 @@ export function createMockApi() {
       case "set_mesh_fec":
       case "set_mesh_faketcp": {
         const keys = b.action === "update_mesh"
-          ? ["name", "mtu", "dedicated_wireguard", "fec", "faketcp"].filter(key => Object.hasOwn(b, key))
+          ? ["name", "auto_wireguard", "wireguard_family", "mtu", "dedicated_wireguard", "fec", "faketcp",
+            "auto_l2tp_v2", "auto_l2tp_v3", "auto_l2tp_v2_mtu", "auto_l2tp_v3_mtu", "auto_openvpn", "openvpn_family", "openvpn_mtu"].filter(key => Object.hasOwn(b, key))
           : [b.action === "set_mesh_wireguard_sharing" ? "dedicated_wireguard" : String(b.action).slice("set_mesh_".length)];
         fields(b, ["action", "id", ...keys]);
         const m = mesh(b.id);
         if (keys.includes("name")) requireValue(name(b.name));
-        if (keys.includes("mtu")) requireValue(m.auto_wireguard && uint(b.mtu) && b.mtu >= 1280 && b.mtu <= 9000);
+        if (keys.includes("auto_openvpn")) requireValue(typeof b.auto_openvpn === "boolean", 400, "Invalid Auto OpenVPN policy");
+        const autoOpenvpn = (b.auto_openvpn ?? m.auto_openvpn) === true;
+        if (keys.includes("openvpn_family")) requireValue(autoOpenvpn &&
+          (b.openvpn_family === "ipv4" || b.openvpn_family === "ipv6" || b.openvpn_family === "both"), 400, "Invalid Auto OpenVPN family");
+        if (keys.includes("openvpn_mtu")) requireValue(autoOpenvpn && openvpnMtu(b.openvpn_mtu), 400, "Invalid Auto OpenVPN MTU");
+        if (keys.includes("auto_wireguard")) requireValue(typeof b.auto_wireguard === "boolean", 400, "Invalid Auto WireGuard policy");
+        const autoWireguard = (b.auto_wireguard ?? m.auto_wireguard) === true;
+        if (keys.includes("wireguard_family")) requireValue(autoWireguard &&
+          (b.wireguard_family === "ipv4" || b.wireguard_family === "ipv6" || b.wireguard_family === "both"), 409, "Invalid Auto WireGuard family");
+        if (keys.includes("mtu")) requireValue(autoWireguard && uint(b.mtu) && b.mtu >= 1280 && b.mtu <= 9000);
         if (keys.includes("dedicated_wireguard")) {
           requireValue(typeof b.dedicated_wireguard === "boolean", 400, "Invalid sharing policy");
-          requireValue(m.auto_wireguard, 409, "WireGuard sharing requires Auto WireGuard");
+          requireValue(autoWireguard, 409, "WireGuard sharing requires Auto WireGuard");
         }
         for (const key of ["fec", "faketcp"]) {
-          if (keys.includes(key)) requireValue(typeof b[key] === "boolean" && (m.auto_wireguard || (b.action !== "update_mesh" && !b[key])));
+          if (keys.includes(key)) requireValue(typeof b[key] === "boolean" && (autoWireguard || (b.action !== "update_mesh" && !b[key])));
         }
-        const mtu = (b.mtu as number | undefined) ?? m.mtu;
-        const dedicated = (b.dedicated_wireguard as boolean | undefined) ?? !!m.dedicated_wireguard;
-        const fec = (b.fec as boolean | undefined) ?? m.fec;
-        const faketcp = (b.faketcp as boolean | undefined) ?? !!m.faketcp;
+        const l2tp = ([2, 3] as const).map(version => {
+          const enabledKey = `auto_l2tp_v${version}` as const;
+          const mtuKey = `auto_l2tp_v${version}_mtu` as const;
+          const hasEnabled = keys.includes(enabledKey), hasMtu = keys.includes(mtuKey);
+          if (hasEnabled) requireValue(typeof b[enabledKey] === "boolean", 400, "Invalid automatic L2TP policy");
+          const enabled = autoWireguard && (hasEnabled ? b[enabledKey] === true : !!m[enabledKey]);
+          requireValue(autoWireguard || b[enabledKey] !== true, 409, "Automatic L2TP requires Auto WireGuard");
+          const override = b[mtuKey];
+          if (hasMtu) requireValue(enabled && uint(override) && override >= (version === 2 ? 1280 : 576) && override <= (version === 2 ? 65000 : 65477));
+          return { enabledKey, mtuKey, enabled, mtu: hasMtu ? override as number : hasEnabled ? undefined : m[mtuKey] };
+        });
+        const changeL2tp = l2tp.some(({ enabledKey, mtuKey, enabled, mtu }) => enabled !== !!m[enabledKey] || mtu !== m[mtuKey]);
+        const mtu = autoWireguard ? (b.mtu as number | undefined) ?? (m.auto_wireguard ? m.mtu : 1420) : 0;
+        const family = (autoWireguard ? b.wireguard_family ?? m.wireguard_family ?? "both" : "both") as Mesh["wireguard_family"];
+        const dedicated = autoWireguard && ((b.dedicated_wireguard as boolean | undefined) ?? !!m.dedicated_wireguard);
+        const fec = autoWireguard && ((b.fec as boolean | undefined) ?? m.fec);
+        const faketcp = autoWireguard && ((b.faketcp as boolean | undefined) ?? !!m.faketcp);
         const changeSharing = dedicated !== !!m.dedicated_wireguard;
         const changeMtu = mtu !== m.mtu;
-        const owned = inventory.tunnels.filter(t => t.intents.some(i => i.kind === "mesh" && i.mesh_id === m.id));
-        if (b.faketcp === true && !changeSharing && !m.faketcp) {
-          requireValue(!owned.some(t => t.refresh_mode === "proxy" && (!changeMtu || t.mtu === mtu)), 409, "userspace UDP proxy cannot refresh FakeTCP transport");
+        const owned = inventory.tunnels.filter(t => ownsWireguard(t, m.id));
+        const retained = (t: Wireguard) => autoWireguard && includesFamily(family, t.ipv6);
+        const moves = (t: Wireguard) => changeSharing || (changeMtu && t.mtu !== mtu);
+        if (faketcp && !m.faketcp) {
+          requireValue(!owned.some(t => retained(t) && !moves(t) && t.refresh_mode === "proxy"), 409, "userspace UDP proxy cannot refresh FakeTCP transport");
         }
+        const additions = [false, true].filter(ipv6 => autoWireguard && includesFamily(family, ipv6) &&
+          (!m.auto_wireguard || !includesFamily(m.wireguard_family, ipv6)));
+        applyMeshWireguard({ id: m.id, mtu, dedicated_wireguard: dedicated, faketcp }, [
+          ...owned.filter(t => retained(t) && moves(t)).map(t => ({ a: t.node_id_peer1, b: t.node_id_peer2, ipv6: t.ipv6, old: t })),
+          ...meshPairs(m, additions),
+        ], affected);
         for (const t of owned) {
-          if (fec !== m.fec || faketcp !== !!m.faketcp) {
-            affected.add(t.node_id_peer1);
-            affected.add(t.node_id_peer2);
-          }
-          if (changeSharing || (changeMtu && t.mtu !== mtu)) {
-            const replacement = !dedicated && inventory.tunnels.find(other =>
-              !(faketcp && other.refresh_mode === "proxy") &&
-              other.mtu === mtu && other.ipv6 === t.ipv6 &&
-              [other.node_id_peer1, other.node_id_peer2].includes(t.node_id_peer1) &&
-              [other.node_id_peer1, other.node_id_peer2].includes(t.node_id_peer2) &&
-              !other.intents.some(i => i.kind === "mesh" && inventory.meshes.some(owner => owner.id === i.mesh_id && owner.dedicated_wireguard)));
-            const intent = { kind: "mesh" as const, mesh_id: m.id };
-            if (replacement) {
-              if (!replacement.intents.some(i => i.kind === "mesh" && i.mesh_id === m.id)) replacement.intents.push(intent);
-            } else if (changeSharing && !dedicated && t.mtu === mtu && !(faketcp && t.refresh_mode === "proxy")) {
-              continue;
-            } else {
-              const id = tunnelId++;
-              const block = 1 + Math.floor(id / 128), octet = 2 * (id % 128);
-              inventory.tunnels.push({ id, mtu, ipv6: t.ipv6, node_id_peer1: t.node_id_peer1, node_id_peer2: t.node_id_peer2,
-                address_peer1: `169.254.${block}.${octet}`, address_peer2: `169.254.${block}.${octet + 1}`, intents: [intent] });
-            }
-            t.intents = t.intents.filter(i => i.kind !== "mesh" || i.mesh_id !== m.id);
-            affected.add(t.node_id_peer1);
-            affected.add(t.node_id_peer2);
-          }
+          if (!retained(t)) detachWireguard(t, m.id, affected);
+          else if (fec !== m.fec || faketcp !== !!m.faketcp || changeL2tp) notePeers(t, affected);
         }
         if (keys.includes("name")) m.name = b.name as string;
-        if (keys.includes("mtu")) m.mtu = mtu;
-        if (keys.includes("dedicated_wireguard")) m.dedicated_wireguard = dedicated;
-        if (keys.includes("fec")) m.fec = fec;
-        if (keys.includes("faketcp")) m.faketcp = faketcp;
+        Object.assign(m, { auto_wireguard: autoWireguard, mtu, wireguard_family: family, dedicated_wireguard: dedicated, fec, faketcp });
+        for (const { enabledKey, mtuKey, enabled, mtu } of l2tp) {
+          m[enabledKey] = enabled;
+          if (enabled && mtu !== undefined) m[mtuKey] = mtu;
+          else delete m[mtuKey];
+        }
+        if (keys.includes("auto_openvpn") || keys.includes("openvpn_family") || keys.includes("openvpn_mtu")) {
+          m.auto_openvpn = autoOpenvpn;
+          if (autoOpenvpn) {
+            m.openvpn_family = (b.openvpn_family ?? m.openvpn_family ?? "both") as Mesh["openvpn_family"];
+            m.openvpn_mtu = (b.openvpn_mtu as number | undefined) ?? m.openvpn_mtu ?? defaultOpenvpnMtu;
+          } else {
+            delete m.openvpn_family;
+            delete m.openvpn_mtu;
+          }
+          reconcileOpenvpn(affected);
+        }
         break;
       }
       case "add_membership":
       case "remove_membership": {
-        fields(b, ["action", "mesh_id", "node_id"]);
-        mesh(b.mesh_id);
+        const add = b.action === "add_membership";
+        fields(b, ["action", "mesh_id", "node_id", ...(add && Object.hasOwn(b, "group") ? ["group"] : [])]);
+        const target = mesh(b.mesh_id);
         node(b.node_id);
-        const exists = inventory.memberships.some(
+        const group = add ? meshGroup(target, b.group) : null;
+        const current = inventory.memberships.find(
           (m) => m.mesh_id === b.mesh_id && m.node_id === b.node_id,
         );
-        if (b.action === "add_membership" && !exists) {
-          inventory.memberships.push({
-            mesh_id: b.mesh_id as number,
-            node_id: b.node_id as number,
-          });
+        const exists = !!current;
+        // A node belongs to one group per mesh; moving requires remove then add.
+        if (add) requireValue(!current || (current.group ?? null) === group, 409, "Node already belongs to the other group of this mesh");
+        if (add && !exists) {
+          const joining = { mesh_id: target.id, node_id: b.node_id as number, group };
+          if (target.auto_wireguard) {
+            const families = [false, true].filter(ipv6 => includesFamily(target.wireguard_family, ipv6));
+            applyMeshWireguard(target, meshPairs(target, families, joining), affected);
+          }
+          inventory.memberships.push(joining);
           affected.add(b.node_id as number);
         }
         if (b.action === "remove_membership" && exists) {
@@ -360,16 +777,13 @@ export function createMockApi() {
             (m) => m.mesh_id !== b.mesh_id || m.node_id !== b.node_id,
           );
           affected.add(b.node_id as number);
-          for (const t of inventory.tunnels)
-            if (
-              [t.node_id_peer1, t.node_id_peer2].includes(b.node_id as number)
-            ) {
-              t.intents = t.intents.filter(
-                (i) => i.kind !== "mesh" || i.mesh_id !== b.mesh_id,
-              );
+          for (const t of inventory.tunnels) {
+            if ((t.node_id_peer1 === b.node_id || t.node_id_peer2 === b.node_id) && ownsWireguard(t, target.id)) {
+              detachWireguard(t, target.id, affected);
             }
+          }
         }
-        // ponytail: membership metadata/removal only, no simulated auto-tunnel creation; use the real backend for topology convergence.
+        if (target.auto_openvpn) reconcileOpenvpn(affected);
         break;
       }
       case "delete_node": {
@@ -389,11 +803,19 @@ export function createMockApi() {
           return !remove;
         });
         inventory.l2tp_v2_tunnels = inventory.l2tp_v2_tunnels.filter(t => t.node_id_peer1 !== b.id && t.node_id_peer2 !== b.id);
+        inventory.openvpn_tunnels = inventory.openvpn_tunnels!.filter(t => {
+          if (t.listener_node_id !== b.id && t.dialer_node_id !== b.id) return true;
+          tcpManagedLinks.delete(t.id);
+          affected.add(t.listener_node_id);
+          affected.add(t.dialer_node_id);
+          return false;
+        });
+        reconcileOpenvpn(affected);
         break;
       }
       case "delete_mesh": {
         fields(b, ["action", "id"]);
-        mesh(b.id);
+        const target = mesh(b.id);
         for (const m of inventory.memberships)
           if (m.mesh_id === b.id) affected.add(m.node_id);
         inventory.meshes = inventory.meshes.filter((m) => m.id !== b.id);
@@ -401,10 +823,9 @@ export function createMockApi() {
           (m) => m.mesh_id !== b.id,
         );
         inventory.invites = inventory.invites.filter((i) => i.mesh_id !== b.id);
-        for (const t of inventory.tunnels)
-          t.intents = t.intents.filter(
-            (i) => i.kind !== "mesh" || i.mesh_id !== b.id,
-          );
+        for (const t of inventory.tunnels) {
+          if (ownsWireguard(t, target.id)) detachWireguard(t, target.id, affected);
+        }
         for (const r of receipts.values())
           if (r.mesh === b.id) {
             r.status = 409;
@@ -413,6 +834,7 @@ export function createMockApi() {
               message: "Mock invite invalidated by mesh deletion",
             };
           }
+        if (target.auto_openvpn) reconcileOpenvpn(affected);
         break;
       }
       case "set_tunnel_refresh_mode": {
@@ -434,17 +856,15 @@ export function createMockApi() {
         requireValue(b.force_duplicate === undefined || typeof b.force_duplicate === "boolean");
         const first = node(b.node_id_peer1), second = node(b.node_id_peer2);
         requireValue(first.id !== second.id && typeof b.ipv6 === "boolean" && uint(b.mtu) && b.mtu >= 1280 && b.mtu <= 9000);
-        const existing = !b.force_duplicate && inventory.tunnels.find(t => t.ipv6 === b.ipv6 && t.mtu === b.mtu &&
-          !t.intents.some(i => i.kind === "mesh" && inventory.meshes.some(owner => owner.id === i.mesh_id && owner.dedicated_wireguard)) &&
-          ((t.node_id_peer1 === first.id && t.node_id_peer2 === second.id) || (t.node_id_peer1 === second.id && t.node_id_peer2 === first.id)));
+        const existing = !b.force_duplicate && shareableWireguard(first.id, second.id, b.ipv6 as boolean, b.mtu as number);
         if (existing) {
           if (!existing.intents.some(intent => intent.kind === "manual")) existing.intents.push({ kind: "manual", mesh_id: null });
         } else {
           const id = tunnelId++;
-          const octet = 2 * (id % 128);
-          const block = 1 + Math.floor(id / 128);
+          const pair = openvpnAddressPair(inventory);
+          if (!pair) throw new Rejection(409, "Shared link-local pool exhausted");
           inventory.tunnels.push({ id, node_id_peer1: first.id, node_id_peer2: second.id, ipv6: b.ipv6 as boolean, mtu: b.mtu as number,
-            address_peer1: `169.254.${block}.${octet}`, address_peer2: `169.254.${block}.${octet + 1}`,
+            address_peer1: pair[0], address_peer2: pair[1],
             intents: [{ kind: "manual", mesh_id: null }] });
         }
         affected.add(first.id);
@@ -505,6 +925,7 @@ export function createMockApi() {
         "/admin/logout": "POST",
         "/admin/me": "GET",
         "/admin/inventory": "GET",
+        "/admin/inventory/events": "GET",
         "/admin/actions": "POST",
         "/admin/invites": "POST",
       };
@@ -515,10 +936,21 @@ export function createMockApi() {
         .map((c: string) => c.trim())
         .find((c: string) => c.startsWith("cat4igp_mock_session="))
         ?.slice("cat4igp_mock_session=".length);
-      for (const [t, expiry] of sessions)
-        if (expiry <= Date.now()) sessions.delete(t);
+      pruneSessions();
       if (path !== "/admin/login")
         requireValue(token && sessions.has(token), 401, "Sign in required");
+      if (req.method !== "GET" || path === "/admin/inventory/events")
+        requireValue(
+          !req.headers.origin ||
+            req.headers.origin === `http://${req.headers.host}` ||
+            req.headers.origin === `https://${req.headers.host}`,
+          403,
+          "Origin rejected",
+        );
+      if (path === "/admin/inventory/events") {
+        streamInventory(res, token!);
+        return;
+      }
       if (req.method === "GET") {
         send(
           200,
@@ -526,13 +958,6 @@ export function createMockApi() {
         );
         return;
       }
-      requireValue(
-        !req.headers.origin ||
-          req.headers.origin === `http://${req.headers.host}` ||
-          req.headers.origin === `https://${req.headers.host}`,
-        403,
-        "Origin rejected",
-      );
       requireValue(
         req.headers["content-type"]?.split(";")[0] === "application/json",
         415,
@@ -574,7 +999,7 @@ export function createMockApi() {
           401,
           "Invalid demo credentials",
         );
-        if (token) sessions.delete(token);
+        if (token) revokeSession(token);
         const next = randomBytes(32).toString("hex");
         sessions.set(next, Date.now() + 900000);
         cookie(next, 900);
@@ -583,7 +1008,7 @@ export function createMockApi() {
       }
       if (path === "/admin/logout") {
         fields(b, []);
-        sessions.delete(token!);
+        revokeSession(token!);
         cookie("", 0);
         send(200, { success: true });
         return;
@@ -618,6 +1043,7 @@ export function createMockApi() {
           ? { mesh: b.join_mesh as number | null, invite: inviteId - 1 }
           : {}),
       });
+      if (reply.status === 200) publishInventory();
       send(reply.status, reply.body);
     } catch (e) {
       if (!res.headersSent)

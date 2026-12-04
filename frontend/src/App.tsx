@@ -6,13 +6,14 @@ import {
   RequestError,
   type Pending,
 } from "./api/request";
-import { inventoryFrom, integer, type Inventory } from "./api/inventory";
+import { inventoryFrom, integer, meshRef, type Inventory, type MeshGroup } from "./api/inventory";
+import { openvpnMtuError, validOpenvpnMtu } from "./api/openvpn";
 import { IconAction } from "./components/Controls";
 import { Login } from "./pages/Login";
 import { Nodes, RenameNode } from "./pages/Nodes";
 import { Meshes, CreateMesh } from "./pages/Meshes";
 import { Memberships, type MembershipScope } from "./pages/Memberships";
-import { Tunnels, L2tpTunnels, L2tpV2Tunnels } from "./pages/Tunnels";
+import { Tunnels, L2tpTunnels, L2tpV2Tunnels, OpenvpnTunnels } from "./pages/Tunnels";
 import { Invites, CreateInvite, InviteCode } from "./pages/Invites";
 import { preferredMode, themeKey, type Mode } from "./theme";
 import {
@@ -31,6 +32,7 @@ import {
   Paper,
   Tab,
   Tabs,
+  TextField,
   ThemeProvider,
   createTheme,
 } from "@mui/material";
@@ -43,15 +45,40 @@ function TunnelTabs({ data, disabled, confirmed, meshName, nodeName }: {
   nodeName: (id: number) => string;
 }) {
   const [protocol, setProtocol] = useState("wireguard");
+  const [selectedNode, setSelectedNode] = useState<number>();
+  const [selectedMesh, setSelectedMesh] = useState<number>();
+  const meshFilter = data.meshes.some(mesh => mesh.id === selectedMesh) ? selectedMesh : undefined;
+  if (selectedMesh !== meshFilter) setSelectedMesh(meshFilter);
+  const meshNodes = useMemo(() => meshFilter === undefined ? undefined : new Set(
+    data.memberships.filter(member => member.mesh_id === meshFilter).map(member => member.node_id),
+  ), [data.memberships, meshFilter]);
+  const nodeOptions = useMemo(() => data.nodes.slice().sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) || a.id - b.id), [data.nodes]);
+  const nodeFilter = data.nodes.some(node => node.id === selectedNode) ? selectedNode : undefined;
+  if (selectedNode !== nodeFilter) setSelectedNode(nodeFilter);
   return <>
     <Tabs value={protocol} onChange={(_, value: string) => setProtocol(value)} aria-label="Tunnel protocols" selectionFollowsFocus>
-      {[["wireguard", "WireGuard"], ["l2tpv2", "L2TPv2"], ["l2tpv3", "L2TPv3"]].map(([id, label]) =>
+      {[["wireguard", "WireGuard"], ["l2tpv2", "L2TPv2"], ["l2tpv3", "L2TPv3"],
+        ...(data.server_features?.openvpn?.role === "controller" ? [["openvpn", "OpenVPN"]] : [])].map(([id, label]) =>
         <Tab key={id} value={id} label={label} id={`tunnel-tab-${id}`} aria-controls={`tunnel-panel-${id}`} />)}
     </Tabs>
+    <TextField select size="small" label="Filter by node" name="tunnel_node_filter"
+      value={nodeFilter ?? ""} onChange={event => setSelectedNode(event.target.value === "" ? undefined : Number(event.target.value))}
+      slotProps={{ select: { native: true }, inputLabel: { shrink: true } }} sx={{ my: 2 }}>
+      <option value="">All nodes</option>
+      {nodeOptions.map(node => <option key={node.id} value={node.id}>{nodeName(node.id)}</option>)}
+    </TextField>
+    <TextField select size="small" label="Filter by mesh" name="tunnel_mesh_filter"
+      value={meshFilter ?? ""} onChange={event => setSelectedMesh(event.target.value === "" ? undefined : Number(event.target.value))}
+      slotProps={{ select: { native: true }, inputLabel: { shrink: true } }} sx={{ my: 2, ml: 1 }}>
+      <option value="">All meshes</option>
+      {data.meshes.map(mesh => <option key={mesh.id} value={mesh.id}>{meshName(mesh.id)}</option>)}
+    </TextField>
     <div role="tabpanel" id={`tunnel-panel-${protocol}`} aria-labelledby={`tunnel-tab-${protocol}`}>
-      {protocol === "wireguard" ? <Tunnels tunnels={data.tunnels} nodes={data.nodes} disabled={disabled} confirmed={confirmed} meshName={meshName} nodeName={nodeName} />
-        : protocol === "l2tpv2" ? <L2tpV2Tunnels data={data} disabled={disabled} confirmed={confirmed} nodeName={nodeName} />
-        : <L2tpTunnels data={data} disabled={disabled} confirmed={confirmed} nodeName={nodeName} />}
+      {protocol === "wireguard" ? <Tunnels tunnels={data.tunnels} nodes={data.nodes} nodeFilter={nodeFilter} meshFilter={meshFilter} meshNodes={meshNodes} disabled={disabled} confirmed={confirmed} meshName={meshName} nodeName={nodeName} />
+        : protocol === "l2tpv2" ? <L2tpV2Tunnels data={data} nodeFilter={nodeFilter} meshFilter={meshFilter} meshNodes={meshNodes} disabled={disabled} confirmed={confirmed} nodeName={nodeName} />
+        : protocol === "openvpn" && data.server_features?.openvpn?.role === "controller" ? <OpenvpnTunnels data={data} nodeFilter={nodeFilter} meshFilter={meshFilter} meshNodes={meshNodes} disabled={disabled} confirmed={confirmed} nodeName={nodeName} />
+        : <L2tpTunnels data={data} nodeFilter={nodeFilter} meshFilter={meshFilter} meshNodes={meshNodes} disabled={disabled} confirmed={confirmed} nodeName={nodeName} />}
     </div>
   </>;
 }
@@ -149,6 +176,8 @@ export function App() {
   const heading = useRef<HTMLHeadingElement>(null);
   const lock = useRef(false);
   const inventoryGeneration = useRef(0);
+  const foregroundRefresh = useRef(false);
+  const sessionGeneration = useRef(0);
   const [mode, setMode] = useState<Mode>(() => {
     const dark = matchMedia("(prefers-color-scheme: dark)").matches;
     try {
@@ -183,26 +212,34 @@ export function App() {
   function failed(e: unknown) {
     setError(message(e));
     if (e instanceof RequestError && e.status === 401) {
+      sessionGeneration.current++;
       inventoryGeneration.current++;
+      foregroundRefresh.current = false;
       setLoading(false);
       setSession("out");
       setData(undefined);
       setCode("");
     }
   }
-  async function refresh() {
+  async function refresh(background = false) {
     const generation = ++inventoryGeneration.current;
-    setLoading(true);
+    if (!background) {
+      foregroundRefresh.current = true;
+      setLoading(true);
+    }
     try {
       const inventory = inventoryFrom(await request("/admin/inventory"));
       if (generation === inventoryGeneration.current) setData(inventory);
     } catch (e) {
       if (generation === inventoryGeneration.current) {
-        setData(undefined);
-        failed(e);
+        if (!background) setData(undefined);
+        if (!background || (e instanceof RequestError && e.status === 401)) failed(e);
       }
     } finally {
-      if (generation === inventoryGeneration.current) setLoading(false);
+      if (!background && generation === inventoryGeneration.current) {
+        foregroundRefresh.current = false;
+        setLoading(false);
+      }
     }
   }
   async function resume() {
@@ -231,7 +268,50 @@ export function App() {
     };
   }, []);
   useEffect(() => {
-    if (session === "in") void refresh();
+    if (session !== "in") return;
+    void refresh();
+
+    let disposed = false;
+    const sessionId = sessionGeneration.current;
+    let queued = false;
+    let reading = false;
+    let timer: number | undefined;
+    const schedule = () => {
+      if (disposed || timer !== undefined || reading) return;
+      timer = window.setTimeout(async () => {
+        timer = undefined;
+        if (disposed || !queued || sessionGeneration.current !== sessionId) return;
+        if (lock.current || foregroundRefresh.current) {
+          schedule();
+          return;
+        }
+        queued = false;
+        reading = true;
+        try { await refresh(true); } finally {
+          reading = false;
+          if (queued) schedule();
+        }
+      }, 250);
+    };
+    const invalidate = () => {
+      queued = true;
+      schedule();
+    };
+    const stream = typeof EventSource === "undefined" ? undefined : new EventSource("/admin/inventory/events");
+    stream?.addEventListener("open", invalidate);
+    stream?.addEventListener("inventory", invalidate);
+    stream?.addEventListener("error", invalidate);
+    stream?.addEventListener("session-expired", () => {
+      if (!disposed && sessionGeneration.current === sessionId) failed(new RequestError("Sign in again to continue.", 401, "auth"));
+    });
+    // Also catch updates if an older controller or a buffering proxy cannot stream.
+    const poll = window.setInterval(invalidate, 30_000);
+    return () => {
+      disposed = true;
+      stream?.close();
+      window.clearInterval(poll);
+      window.clearTimeout(timer);
+    };
   }, [session]);
   useEffect(() => {
     heading.current?.focus();
@@ -293,6 +373,7 @@ export function App() {
   async function logout() {
     if (lock.current) return;
     inventoryGeneration.current++;
+    foregroundRefresh.current = false;
     setLoading(false);
     lock.current = true;
     setBusy(true);
@@ -316,6 +397,7 @@ export function App() {
   }
   async function attempt(action: Pending) {
     if (lock.current) return;
+    const generation = sessionGeneration.current;
     lock.current = true;
     setBusy(true);
     setError("");
@@ -323,12 +405,14 @@ export function App() {
     setCode("");
     try {
       const result = await send(action);
+      if (generation !== sessionGeneration.current) return;
       setPending(undefined);
       if (action.endpoint === "/admin/invites")
         setCode(result.invite_code as string);
       setNotice(`${action.label} committed.`);
       await refresh();
     } catch (e) {
+      if (generation !== sessionGeneration.current) return;
       if (e instanceof RequestError && e.outcome === "rejected")
         setPending(undefined);
       failed(e);
@@ -389,15 +473,24 @@ export function App() {
     const values = fields(event);
     try {
       const auto = values.get("auto") === "on";
+      const topology = String(values.get("topology") ?? "full");
+      if (topology !== "full" && topology !== "bipartite")
+        throw new Error("Select a mesh type.");
       const mtu = auto ? Number(values.get("mtu")) : 0;
       if (!integer(mtu) || (auto && (mtu < 1280 || mtu > 9000)))
         throw new Error("MTU must be an integer between 1280 and 9000.");
+      const autoOpenvpn = values.has("auto_openvpn");
+      const openvpnMtu = Number(values.get("openvpn_mtu"));
+      if (autoOpenvpn && !validOpenvpnMtu(openvpnMtu)) throw new Error(openvpnMtuError);
       start(
         "/admin/actions",
         {
           action: "create_mesh",
           name: checkedName(String(values.get("name"))),
+          // Full meshes keep the legacy body; the server defaults to "full".
+          ...(topology === "bipartite" ? { topology } : {}),
           auto_wireguard: auto,
+          ...(autoOpenvpn ? { auto_openvpn: true, openvpn_family: values.get("openvpn_family"), openvpn_mtu: openvpnMtu } : {}),
           ...(auto && values.get("dedicated_wireguard") === "on" ? { dedicated_wireguard: true } : {}),
           auto_l2tp_v2: auto && values.get("auto_l2tp_v2") === "on",
           auto_l2tp_v3: auto && values.get("auto_l2tp_v3") === "on",
@@ -408,7 +501,7 @@ export function App() {
           faketcp: auto && values.get("faketcp") === "on",
           mtu,
         },
-        "Create mesh",
+        topology === "bipartite" ? "Create A/B mesh group" : "Create mesh",
       );
     } catch (e) {
       failed(e);
@@ -421,7 +514,7 @@ export function App() {
       const mesh = String(values.get("mesh"));
       const expiry = String(values.get("expiry"));
       const max_uses = !max || Number(max) === 0 ? null : Number(max);
-      const join_mesh = mesh ? Number(mesh) : null;
+      const target = mesh ? meshTarget(mesh) : null;
       const expires_at = expiry ? new Date(expiry).getTime() : null;
       if (
         max_uses !== null &&
@@ -431,42 +524,57 @@ export function App() {
           "Maximum uses must be 0 (unlimited), blank, or an integer from 1 to 2147483647.",
         );
       if (
-        join_mesh !== null &&
-        (!integer(join_mesh) || !data?.meshes.some((m) => m.id === join_mesh))
-      )
-        throw new Error("Select an existing mesh.");
-      if (
         expires_at !== null &&
         (!integer(expires_at) || expires_at <= Date.now())
       )
         throw new Error("Expiry must be in the future (your local time).");
       start(
         "/admin/invites",
-        { expires_at, max_uses, join_mesh },
+        {
+          expires_at,
+          max_uses,
+          join_mesh: target?.mesh_id ?? null,
+          ...(target?.group ? { group: target.group } : {}),
+        },
         "Create invite",
       );
     } catch (e) {
       failed(e);
     }
   }
+  // Resolves a mesh selection ("3", or "3:a" for group A of an A/B mesh, or a
+  // separate group field) against the current inventory. A/B meshes require a
+  // group; full meshes reject one so a stale form cannot target the wrong side.
+  function meshTarget(value: string, groupField?: FormDataEntryValue | null) {
+    const [id, scoped] = value.split(":");
+    const mesh_id = Number(id);
+    const group = scoped ?? (groupField ? String(groupField) : undefined);
+    const mesh = /^\d+$/.test(id) ? data?.meshes.find((m) => m.id === mesh_id) : undefined;
+    if (!mesh) throw new Error("Select an existing mesh.");
+    if (mesh.topology === "bipartite") {
+      if (group !== "a" && group !== "b")
+        throw new Error(`Select group A or B of ${meshName(mesh_id)}.`);
+      return { mesh_id, group: group as MeshGroup };
+    }
+    if (group !== undefined)
+      throw new Error(`${meshName(mesh_id)} is a full-mesh group without A/B groups.`);
+    return { mesh_id };
+  }
   function addMembership(event: FormEvent<HTMLFormElement>) {
     const values = fields(event);
-    const mesh_id = Number(values.get("mesh"));
-    const node_id = Number(values.get("node"));
-    if (
-      !integer(mesh_id) ||
-      !integer(node_id) ||
-      !data?.meshes.some((m) => m.id === mesh_id) ||
-      !data.nodes.some((n) => n.id === node_id)
-    ) {
-      setError("Select an existing mesh and node.");
-      return;
+    try {
+      const target = meshTarget(String(values.get("mesh") ?? ""), values.get("group"));
+      const node_id = Number(values.get("node"));
+      if (!integer(node_id) || !data?.nodes.some((n) => n.id === node_id))
+        throw new Error("Select an existing mesh and node.");
+      start(
+        "/admin/actions",
+        { action: "add_membership", ...target, node_id },
+        `Add node #${node_id} to mesh ${meshRef(target.mesh_id, target.group)}`,
+      );
+    } catch (e) {
+      failed(e);
     }
-    start(
-      "/admin/actions",
-      { action: "add_membership", mesh_id, node_id },
-      `Add node #${node_id} to mesh #${mesh_id}`,
-    );
   }
   function confirmed(payload: object, label: string, warning: string) {
     if (pending || lock.current || loading) return;
@@ -476,10 +584,10 @@ export function App() {
     setConfirmation({ label, warning, proceed });
   }
   const disabled = busy || !!pending || loading;
-  const meshName = (id: number | null) =>
+  const meshName = (id: number | null, group?: MeshGroup | null) =>
     id === null
       ? "Any mesh"
-      : `${data?.meshes.find((m) => m.id === id)?.name ?? "Mesh"} · #${id}`;
+      : `${data?.meshes.find((m) => m.id === id)?.name ?? "Mesh"} · ${meshRef(id, group)}`;
   const nodeName = (id: number) =>
     `${data?.nodes.find((n) => n.id === id)?.name ?? "Node"} · #${id}`;
 
@@ -713,6 +821,7 @@ export function App() {
                   {tab === "Invites" && (
                     <CreateInvite
                       meshes={data.meshes}
+                      meshName={meshName}
                       disabled={disabled}
                       createInvite={createInvite}
                     />

@@ -30,5 +30,11 @@ libp2p = { workspace = true, features = ["dns"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 rand08 = { package = "rand", version = "0.8" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+chrono = { workspace = true }
+rcgen = "0.13.2"
+socket2 = "0.6"
+tempfile = "3.8"
+
 [dev-dependencies]
 tempfile = "3.8"

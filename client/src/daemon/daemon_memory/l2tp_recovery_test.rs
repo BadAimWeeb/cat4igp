@@ -87,7 +87,7 @@ async fn paired_snapshot_dependency_recovery() {
         remote_cookie: if child_side { "0101010101010101" } else { "0202020202020202" }.into(),
         security_mode: "wireguard".into(), wireguard_tunnel_id: Some(50), mtu: 1500,
     };
-    let mut snapshot = TopologySnapshot { node_id: index as i32+1, revision: 1, tunnels: vec![wg], l2tp_tunnels: vec![l2tp], l2tp_v2_tunnels: vec![], l2tp_availability: None };
+    let mut snapshot = TopologySnapshot { node_id: index as i32+1, revision: 1, tunnels: vec![wg], l2tp_tunnels: vec![l2tp], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() };
     let mut config = ClientConfig::default();
     config.tunnel_protocols.l2tp = true;
     // The actuator allocates from the configured range, not preferred_port.
@@ -109,7 +109,7 @@ async fn paired_snapshot_dependency_recovery() {
         println!("INITIAL_DONE");
     }
     let started = Instant::now();
-    let empty = TopologySnapshot { node_id: snapshot.node_id, revision: 2, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None };
+    let empty = TopologySnapshot { node_id: snapshot.node_id, revision: 2, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() };
     memory.apply_topology_snapshot(empty.clone(), &keys[index].to_base64()).await.unwrap();
     assert!(!exists("catl32") && !exists(&wg_name));
     assert!(exists("sentinel50"));

@@ -156,12 +156,20 @@ def read_backup(path):
             tables.append("l2tpv2_tunnels")
         if "202611140000000000" in migrations:
             tables.extend(("tunnel_dependencies", "tunnel_id_registry"))
+        if "202612030000000000" in migrations:
+            tables.append("openvpn_tunnels")
+        if "202612030000020000" in migrations:
+            tables.extend(("mesh_openvpn_policy", "mesh_openvpn_links"))
+        if "202612030000030000" in migrations:
+            tables.append("mesh_openvpn_failed_endpoints")
         for table in tables:
             cursor = db.execute(f'SELECT * FROM "{table}"')
             columns = [column[0] for column in cursor.description]
             topology_columns[table] = tuple(columns)
-            keys = (("tunnel_id", "kind", "mesh_id") if table == "tunnel_intents" else
-                    ("child_id",) if table == "tunnel_dependencies" else ("id",))
+            keys = {"tunnel_intents": ("tunnel_id", "kind", "mesh_id"),
+                    "tunnel_dependencies": ("child_id",), "mesh_openvpn_policy": ("mesh_id",),
+                    "mesh_openvpn_links": ("peer_a", "peer_b", "ipv6") if "202612030000030000" in migrations else ("peer_a", "peer_b"),
+                    "mesh_openvpn_failed_endpoints": ("tunnel_id", "endpoint")}.get(table, ("id",))
             if not set(keys).issubset(columns):
                 raise InspectionError("missing topology key columns")
             key_indices = [columns.index(key) for key in keys]

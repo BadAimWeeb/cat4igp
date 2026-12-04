@@ -288,7 +288,7 @@ async fn abort_holds_switch_guard_until_port_is_released() {
         assert!(Future::poll(abort.as_mut(), cx).is_pending());
         std::task::Poll::Ready(())
     }).await;
-    let snapshot = TopologySnapshot { node_id: 0, revision: 0, tunnels: Vec::new(), l2tp_tunnels: Vec::new(), l2tp_v2_tunnels: Vec::new(), l2tp_availability: None };
+    let snapshot = TopologySnapshot { node_id: 0, revision: 0, tunnels: Vec::new(), l2tp_tunnels: Vec::new(), l2tp_v2_tunnels: Vec::new(), l2tp_availability: None, openvpn_tunnels: Vec::new() };
     let mut switch = std::pin::pin!(memory.switch_refresh(1, &snapshot));
     std::future::poll_fn(|cx| {
         assert!(Future::poll(switch.as_mut(), cx).is_pending());
@@ -312,7 +312,7 @@ async fn cancelled_rollback_does_not_swap_underlay_before_invalidation() {
     memory.wireguard.lock().await.insert(1, tunnel("new"));
     memory.refresh_wireguard.lock().await.insert(1, tunnel("old"));
     memory.refresh_switched.lock().await.insert(1);
-    let snapshot = TopologySnapshot { node_id: 0, revision: 0, tunnels: Vec::new(), l2tp_tunnels: Vec::new(), l2tp_v2_tunnels: Vec::new(), l2tp_availability: None };
+    let snapshot = TopologySnapshot { node_id: 0, revision: 0, tunnels: Vec::new(), l2tp_tunnels: Vec::new(), l2tp_v2_tunnels: Vec::new(), l2tp_availability: None, openvpn_tunnels: Vec::new() };
 
     let l2tp = memory.l2tp.lock().await;
     let mut rollback = Box::pin(memory.rollback_refresh(1, &snapshot));
@@ -380,7 +380,7 @@ async fn rejected_candidate_reservation_survives_tunnel_removal_and_restart() {
         daemon.memory.wireguard.lock().await.insert(id, WireguardTunnelC::new(id, id + 1, false, 1420, os, None));
     }
     let unrelated = daemon.memory.reserve_refresh_port(2, None).await.unwrap();
-    let snapshot = TopologySnapshot { node_id: 1, revision: 1, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None };
+    let snapshot = TopologySnapshot { node_id: 1, revision: 1, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() };
     daemon.memory.reconcile_wireguard_tunnels(&snapshot, "").await.unwrap();
     assert!(daemon.memory.wireguard.lock().await.is_empty());
     assert!(daemon.memory.reserve_refresh_port(3, Some(port)).await.is_err());
@@ -433,7 +433,7 @@ async fn failed_stale_cleanup_keeps_candidate_port_reserved() {
     };
     let tunnel = WireguardTunnelC::gen_new_wg_tunnel(Arc::new(info.clone()), String::new(), None, 0, 0, false);
     daemon.memory.wireguard.lock().await.insert(1, WireguardTunnelC::new(1, 2, false, 1420, tunnel, None));
-    let snapshot = TopologySnapshot { node_id: 7, revision: 1, tunnels: vec![info], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None };
+    let snapshot = TopologySnapshot { node_id: 7, revision: 1, tunnels: vec![info], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() };
     for _ in 0..2 {
         assert!(daemon.reconcile_refresh(&mut config, &snapshot).await.unwrap_err().contains("naming flags missing"));
         assert_eq!(daemon.memory.refresh_ports.lock().await.get(&1), Some(&port));
@@ -486,7 +486,7 @@ async fn completed_refresh_updates_journal_verified_cache_without_releasing_live
             created_at: 0, updated_at: 0,
             refresh_mode: cat4igp_shared::control::RefreshMode::DualLink, refresh: Default::default(),
         }],
-        l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None,
+        l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new(),
     };
     let (old_port, new_port) = (32000, 32001);
     daemon.memory.restore_ports(&[(1, old_port)].into_iter().collect()).await.unwrap();

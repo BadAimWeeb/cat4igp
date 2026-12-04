@@ -295,14 +295,8 @@ impl Daemon {
     }
 
     async fn candidate_endpoint(&self, tunnel: &WireguardTunnelInfo, port: u16) -> Result<std::net::SocketAddr, String> {
-        use std::net::ToSocketAddrs;
-        let hostnames = self.hostnames.lock().await;
-        let hostname = if tunnel.endpoint_ipv6 { &hostnames.1 } else { &hostnames.0 }.clone();
-        drop(hostnames);
-        if let Some(hostname) = hostname {
-            let endpoint = (hostname.as_str(), port).to_socket_addrs().map_err(|e| e.to_string())?.find(|a| a.is_ipv6() == tunnel.endpoint_ipv6).ok_or("hostname has no requested address family")?;
-            if endpoint.ip().is_unspecified() || endpoint.ip().is_multicast() { return Err("invalid refresh endpoint".into()); }
-            return Ok(endpoint);
+        if let Some(hostname) = self.public_hostname(tunnel.endpoint_ipv6).await {
+            return super::openvpn_reachability::resolve_configured(&hostname, port, tunnel.endpoint_ipv6).await;
         }
         if tunnel.faketcp { return Err("FakeTCP refresh requires a public hostname and port forwarding".into()); }
         let mut detector = crate::network::PublicIpDetector::new();
@@ -540,7 +534,7 @@ mod tests {
         config.controller_signing_key = Some("signing".into());
         config.controller_encryption_key = Some("encryption".into());
         *daemon.server_config.lock().await = Some(config);
-        let snapshot = TopologySnapshot { node_id: 7, revision: 1, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None };
+        let snapshot = TopologySnapshot { node_id: 7, revision: 1, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() };
         assert!(daemon.restore_refresh_active(&snapshot).await.is_err());
         assert!(daemon.refresh_state.lock().await.node_id.is_none());
         assert_eq!(fs::read(dir.path().join(FILE)).unwrap(), original);
@@ -582,7 +576,7 @@ mod tests {
                     active_generation: 2, active_slot: 1, ..Default::default()
                 },
             }],
-            l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None,
+            l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new(),
         };
         assert!(daemon.restore_refresh_active(&snapshot).await.is_err());
         let store = Store::load(dir.path()).unwrap();

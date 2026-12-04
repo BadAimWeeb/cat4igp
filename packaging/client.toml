@@ -8,6 +8,11 @@ allow_insecure_l2tp = false
 min = 51820
 max = 52000 # Exclusive
 
+# Optional OpenVPN TCP listener range; omit to mirror the configured UDP range.
+# [tcp_port_range]
+# min = 51820
+# max = 52000 # Exclusive
+
 [tunnel_protocols]
 wireguard = true
 l2tp = false

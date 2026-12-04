@@ -219,7 +219,7 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
                                 ControlRequest::Features(_) => ControlResponse::Features(FeatureSupport::default()),
                                 ControlRequest::Snapshot => {
                                     let issued = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-                                    let snapshot = TopologySnapshot { node_id: 42, revision: 7, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None };
+                                    let snapshot = TopologySnapshot { node_id: 42, revision: 7, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() };
                                     ControlResponse::SnapshotEnvelope(seal_topology_snapshot(&authority, recipient.as_deref().unwrap(), MessageMeta {
                                         message_id: "a".repeat(32), network_id: "default".into(), recipient_node_id: 42,
                                         issued_at_ms: issued, expires_at_ms: issued + 10_000, topology_revision: 7,

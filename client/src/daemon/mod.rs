@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,13 +11,15 @@ use tokio::sync::{Mutex, mpsc};
 use crate::config::ClientConfig;
 use crate::config::ServerConfig;
 use cat4igp_shared::{
-    control::{ControlRequest, ControlResponse, MessageMeta, TopologySnapshot, TunnelAnswer},
+    control::{ClientReport, ControlRequest, ControlResponse, MessageMeta, TopologySnapshot, TunnelAnswer},
     custom_type::WireguardAnswered,
 };
 
 pub mod client;
 pub mod control;
 mod control_relay;
+mod openvpn_reachability;
+mod openvpn_stun;
 mod refresh;
 mod topology_cache;
 mod daemon_memory;
@@ -32,6 +34,7 @@ pub struct Daemon {
     config: Arc<ClientConfig>,
     config_path: Option<PathBuf>,
     hostnames: Arc<Mutex<(Option<String>, Option<String>)>>,
+    openvpn_stun: Arc<std::sync::Mutex<openvpn_reachability::StunCache>>,
     server_config: Arc<Mutex<Option<ServerConfig>>>,
     secret: SharedSecret,
     memory: Arc<daemon_memory::DaemonMemory>,
@@ -105,11 +108,15 @@ impl Daemon {
         let linux = cfg!(target_os = "linux");
         let path = std::env::var_os("PATH");
         let l2tp = self.config.tunnel_protocols.l2tp && linux;
+        let openvpn = self.memory.openvpn_fingerprint().map(|fingerprint| cat4igp_shared::control::OpenvpnSupport::Client { fingerprint });
         cat4igp_shared::control::FeatureSupport {
             wireguard, l2tp_v2: l2tp && executable_in_path("xl2tpd", path.as_deref()) && executable_in_path("pppd", path.as_deref()), l2tp_v3: l2tp,
             faketcp: wireguard && linux && executable_in_path("nft", path.as_deref()), fec: wireguard,
             refresh_proxy: wireguard, refresh_dual_link: wireguard && linux,
             wireguard_stats: wireguard,
+            openvpn,
+            openvpn_reachability: None,
+            openvpn_dns: openvpn.is_some(),
         }
     }
 
@@ -133,6 +140,12 @@ impl Daemon {
                 secret
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(openvpn) = config.openvpn.as_ref().filter(|openvpn| openvpn.certificate.is_none()) {
+            if let Err(error) = crate::tunnel::openvpn::identity::provision(openvpn, &config.data_dir) {
+                eprintln!("[daemon] cannot provision OpenVPN identity: {error}");
+            }
+        }
 
         // Load server configuration if it exists and ensure local WireGuard keypair is persisted.
         let mut server_config = match ServerConfig::load(&config.data_dir) {
@@ -154,6 +167,7 @@ impl Daemon {
                 config.public_hostname_ipv4.clone(),
                 config.public_hostname_ipv6.clone(),
             ))),
+            openvpn_stun: Arc::default(),
             config: Arc::new(config),
             config_path,
             server_config: Arc::new(Mutex::new(server_config)),
@@ -709,6 +723,10 @@ impl Daemon {
         if let Err(error) = self.memory.cleanup_l2tp().await {
             eprintln!("[daemon] L2TP cleanup failed: {error}");
         }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.memory.cleanup_openvpn_tunnels().await {
+            eprintln!("[daemon] OpenVPN cleanup failed: {error}");
+        }
         if let Some(plane) = self.control_plane.lock().unwrap().take() {
             plane.stop();
         }
@@ -723,6 +741,7 @@ impl Daemon {
             config: self.config.clone(),
             config_path: self.config_path.clone(),
             hostnames: Arc::clone(&self.hostnames),
+            openvpn_stun: Arc::clone(&self.openvpn_stun),
             server_config: Arc::clone(&self.server_config),
             secret: SharedSecret {
                 secret: self.secret.secret.clone(),
@@ -957,7 +976,23 @@ impl Daemon {
             .unwrap()
             .clone()
             .ok_or_else(|| "control plane is not enrolled".to_string())?;
-        let features = match plane.request(ControlRequest::Features(self.feature_support())).await? {
+        let local_features = self.feature_support();
+        #[cfg(target_os = "linux")]
+        let (local_features, openvpn_listener_ports) = if local_features.openvpn.is_some() {
+            let reachability = self.openvpn_reachability().await;
+            let ports = self.openvpn_listener_report().await;
+            (cat4igp_shared::control::FeatureSupport { openvpn_reachability: Some(reachability), ..local_features }, Some(ports))
+        } else {
+            (local_features, None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let openvpn_listener_ports = None;
+        let report = ClientReport {
+            features: local_features,
+            client_version: Some(env!("CARGO_PKG_VERSION").into()),
+            openvpn_listener_ports,
+        };
+        let features = match plane.request(ControlRequest::Features(report)).await? {
             ControlResponse::Features(features) => features,
             ControlResponse::Rejected(error) => return Err(error),
             _ => return Err("controller does not advertise feature support".into()),
@@ -1180,30 +1215,18 @@ impl Daemon {
             .await;
     }
 
+    async fn public_hostname(&self, ipv6: bool) -> Option<String> {
+        let hostnames = self.hostnames.lock().await;
+        if ipv6 { &hostnames.1 } else { &hostnames.0 }.clone()
+    }
+
     async fn local_endpoint(
         &self,
         tunnel: &cat4igp_shared::control::WireguardTunnelInfo,
     ) -> Result<SocketAddr, String> {
         let port = self.memory.reserve_tunnel_port(tunnel.tunnel_id).await?;
-        let hostnames = self.hostnames.lock().await;
-        let hostname = if tunnel.endpoint_ipv6 {
-            &hostnames.1
-        } else {
-            &hostnames.0
-        }
-        .clone();
-        drop(hostnames);
-        if let Some(hostname) = hostname {
-            // ponytail: refreshed on the next control poll; trigger reconciliation here for lower latency.
-            let address = (hostname.as_str(), port)
-                .to_socket_addrs()
-                .map_err(|error| format!("failed to resolve {hostname}: {error}"))?
-                .find(|address| address.is_ipv6() == tunnel.endpoint_ipv6)
-                .ok_or_else(|| format!("{hostname} has no requested address family"))?;
-            if address.ip().is_unspecified() || address.ip().is_multicast() {
-                return Err("configured endpoint is unspecified or multicast".to_string());
-            }
-            return Ok(address);
+        if let Some(hostname) = self.public_hostname(tunnel.endpoint_ipv6).await {
+            return openvpn_reachability::resolve_configured(&hostname, port, tunnel.endpoint_ipv6).await;
         }
         if tunnel.faketcp {
             return Err("FakeTCP requires a configured public hostname and TCP port forwarding; UDP STUN cannot discover its endpoint".into());

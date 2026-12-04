@@ -64,6 +64,10 @@ enum Commands {
         json: bool,
     },
 
+    /// Provision the configured OpenVPN identity if needed and print its SHA-256 pin
+    #[cfg(target_os = "linux")]
+    OpenvpnFingerprint,
+
     /// Detect public IP
     PublicIp {
         /// IP family (ipv4, ipv6, or both)
@@ -95,6 +99,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             start_daemon(client_config, config_path).await?;
+        }
+
+        #[cfg(target_os = "linux")]
+        Some(Commands::OpenvpnFingerprint) => {
+            let client_config = config::ClientConfig::from_file(&config_path)?;
+            let openvpn = client_config.openvpn.ok_or("no [openvpn] section in client configuration")?;
+            println!("{}", tunnel::openvpn::identity::provision(&openvpn, &client_config.data_dir)?.pin);
         }
 
         Some(Commands::RegisterBundle { bundle }) => {
@@ -307,9 +318,10 @@ async fn start_daemon(
     println!("  Daemon socket: {:?}", config.daemon_socket);
     println!("  Data directory: {:?}", config.data_dir);
     println!(
-        "  Port range: {}-{}",
+        "  UDP port range: {}..{} (exclusive)",
         config.port_range.min, config.port_range.max
     );
+    println!("  TCP port range: {}..{} (exclusive)", config.tcp_port_range.min, config.tcp_port_range.max);
 
     if let Some(hostname) = &config.public_hostname_ipv4 {
         println!("  Public IPv4 hostname: {}", hostname);

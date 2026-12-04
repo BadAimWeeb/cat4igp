@@ -424,7 +424,7 @@ mod tests {
     }
 
     fn snapshot(revision: i64) -> TopologySnapshot {
-        TopologySnapshot { node_id: 7, revision, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None }
+        TopologySnapshot { node_id: 7, revision, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() }
     }
 
     fn port_snapshot(revision: i64) -> TopologySnapshot {

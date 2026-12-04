@@ -19,6 +19,7 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
             completed,
             identity::Keypair::generate_ed25519(),
             "test".into(),
+            tokio::sync::watch::channel(()).0,
         );
         assert_eq!(
             crate::db::get_invites(&mut conn).unwrap().len(),
@@ -35,6 +36,7 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
                 expires_at: None,
                 max_uses: Some(1),
                 join_mesh: None,
+                group: None,
                 reply,
             })
             .is_ok()
@@ -46,6 +48,7 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
             expires_at: None,
             max_uses: Some(1),
             join_mesh: None,
+            group: None,
         })
     };
     let overloaded = router::operator::create_invite(
@@ -100,6 +103,7 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
             expires_at: None,
             max_uses: Some(2),
             join_mesh: None,
+            group: None,
         }),
     )
     .await;
@@ -119,6 +123,7 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
             expires_at: None,
             max_uses: None,
             join_mesh: None,
+            group: None,
             reply,
         })
         .is_ok()
@@ -135,6 +140,7 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
             completed,
             identity::Keypair::generate_ed25519(),
             "test".into(),
+            tokio::sync::watch::channel(()).0,
         );
     })
     .await
@@ -148,6 +154,7 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
             expires_at: None,
             max_uses: None,
             join_mesh: None,
+            group: None,
             reply,
         })
         .is_ok()
@@ -252,4 +259,32 @@ fn fresh_network_rejects_old_control_peer_and_unused_invitation() {
     assert!(crate::db::control_identity_for_peer(&mut fresh, &peer.to_string()).is_err());
     assert_eq!(crate::db::control_identity_for_peer(&mut old, &peer.to_string()).unwrap().topology_revision, old_revision);
     assert_eq!(crate::db::get_invites(&mut old).unwrap().iter().find(|invite| invite.code == "old-unused").unwrap().used_count, 0);
+}
+
+#[test]
+fn authenticated_client_version_is_reported_without_openvpn() {
+    use cat4igp_shared::control::{ClientReport, ControlRequest, ControlResponse, FeatureSupport, OpenvpnListenerPorts};
+    use diesel::{connection::SimpleConnection, prelude::*, sql_types::Text};
+    let mut conn = diesel::SqliteConnection::establish(":memory:").unwrap();
+    crate::db::migrate(&mut conn, true).unwrap();
+    let controller = libp2p::identity::Keypair::generate_ed25519();
+    let peer = libp2p::identity::Keypair::generate_ed25519().public().to_peer_id();
+    conn.batch_execute("INSERT INTO nodes(id,name,auth_key) VALUES(1,'client','test');").unwrap();
+    diesel::sql_query("INSERT INTO node_control_identities(node_id,peer_id,signing_key,encryption_key) VALUES(1,?,'test','test')")
+        .bind::<Text, _>(peer.to_string()).execute(&mut conn).unwrap();
+    let request = |version| ControlRequest::Features(ClientReport {
+        features: FeatureSupport { wireguard: true, ..Default::default() },
+        client_version: Some(version),
+        openvpn_listener_ports: Some(OpenvpnListenerPorts { ipv4: vec![51820], ..Default::default() }),
+    });
+    let inventory = |conn: &mut diesel::SqliteConnection| crate::admin::read(conn, crate::admin::Operation::Inventory).unwrap()["nodes"][0].clone();
+    assert!(matches!(control_response(&mut conn, &controller.public().to_peer_id(), "", &controller, "test", request("0.2.1".into())).0, ControlResponse::Rejected(_)));
+    assert!(inventory(&mut conn).get("client_version").is_none());
+    for version in ["0.2.1", "0.2.2-rc.1+test"] {
+        assert!(matches!(control_response(&mut conn, &peer, "", &controller, "test", request(version.into())).0, ControlResponse::Features(_)));
+        let node = inventory(&mut conn);
+        assert_eq!(node["client_version"], version);
+        assert_eq!(node["features"]["wireguard"], true);
+        assert!(node.get("openvpn_listener_ports").is_none());
+    }
 }

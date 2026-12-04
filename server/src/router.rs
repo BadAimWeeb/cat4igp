@@ -6,6 +6,7 @@ use axum::{
 
 pub(crate) async fn make_router(
     jobs: crate::DatabaseSender,
+    inventory_events: tokio::sync::watch::Receiver<()>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     use tower_http::services::{ServeDir, ServeFile};
     let web = if let Some(path) = std::env::var_os("WEB_ROOT") {
@@ -23,7 +24,7 @@ pub(crate) async fn make_router(
     };
     Ok(web.nest(
             "/admin",
-            crate::admin::router(jobs.clone())
+            crate::admin::router(jobs.clone(), inventory_events)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { e })?,
         )

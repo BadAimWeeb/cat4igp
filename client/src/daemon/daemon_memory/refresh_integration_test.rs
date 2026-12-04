@@ -25,7 +25,7 @@ fn info(peer_id: i32, peer: &Key, endpoint: &str) -> WireguardTunnelInfo {
 }
 
 fn snapshot(info: Option<WireguardTunnelInfo>) -> TopologySnapshot {
-    TopologySnapshot { node_id: 1, revision: 1, tunnels: info.into_iter().collect(), l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None }
+    TopologySnapshot { node_id: 1, revision: 1, tunnels: info.into_iter().collect(), l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() }
 }
 
 fn name(info: &WireguardTunnelInfo, alternate: bool) -> String {

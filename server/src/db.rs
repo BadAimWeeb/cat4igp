@@ -99,17 +99,17 @@ pub fn migrate(conn: &mut SqliteConnection, apply: bool) -> Result<(), String> {
         }
         return verify_schema(conn);
     }
-    // ponytail: one migration writer; coordinate externally before multi-instance upgrades.
-    check_schema(conn, true)?;
-    let versions = conn
-        .run_pending_migrations(MIGRATIONS)
+    // Serialize schema checks and commit the entire upgrade together. Diesel's
+    // per-migration transactions become savepoints inside this transaction.
+    let applied = conn
+        .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|conn| {
+            check_schema(conn, true)?;
+            Ok(conn.run_pending_migrations(MIGRATIONS)?.len())
+        })
         .map_err(|e| e.to_string())?;
-    for version in &versions {
-        eprintln!("Applied database migration {version}");
-    }
     eprintln!(
         "Database is up to date ({} migrations applied)",
-        versions.len()
+        applied
     );
     Ok(())
 }
@@ -181,6 +181,8 @@ pub struct InviteCommand {
     pub expires_at: Option<chrono::NaiveDateTime>,
     pub max_uses: Option<i32>,
     pub join_mesh: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<cat4igp_shared::rest::operator::MeshGroup>,
     pub applied_at: chrono::NaiveDateTime,
 }
 
@@ -203,8 +205,11 @@ pub fn apply_invite(
         return Ok(Err("invalid selected invite ID/code".into()));
     }
     // One authenticated operator principal today; scope by operator ID when multi-operator auth exists.
-    let fingerprint =
-        serde_json::to_string(&(command.expires_at, command.max_uses, command.join_mesh)).unwrap();
+    let fingerprint = if let Some(group) = command.group {
+        serde_json::to_string(&(command.expires_at, command.max_uses, command.join_mesh, group)).unwrap()
+    } else {
+        serde_json::to_string(&(command.expires_at, command.max_uses, command.join_mesh)).unwrap()
+    };
     conn.transaction(|conn| {
         if let Some(previous) = diesel::sql_query("SELECT json_extract(value,'$.fingerprint') AS fingerprint, json_extract(value,'$.result') AS result FROM application_kv WHERE key = ?")
             .bind::<Text, _>(format!("operator_invite_result/{}", command.request_id)).get_result::<Previous>(conn).optional()? {
@@ -217,15 +222,20 @@ pub fn apply_invite(
             Err("invite capacity must be positive and expiry must be in the future".into())
         } else if let Some(mesh) = command.join_mesh {
             use crate::schema::mesh_groups::dsl::*;
-            if !diesel::select(diesel::dsl::exists(mesh_groups.filter(id.eq(mesh)))).get_result::<bool>(conn)? {
-                Err("unknown invite mesh".into())
-            } else { Ok(command.code.clone()) }
+            match mesh_groups.find(mesh).select(topology).first::<String>(conn).optional()? {
+                None => Err("unknown invite mesh".into()),
+                Some(t) if !valid_mesh_group(&t, command.group.map(|group| group.as_str())) => Err(mesh_group_error(&t).into()),
+                Some(_) => Ok(command.code.clone()),
+            }
+        } else if command.group.is_some() {
+            Err("mesh group requires an invite mesh".into())
         } else { Ok(command.code.clone()) };
         if result.is_ok() {
             use crate::schema::invites::dsl::*;
             diesel::insert_into(invites).values((id.eq(command.id), code.eq(&command.code),
                 created_at.eq(command.applied_at), expires_at.eq(command.expires_at), used_count.eq(0),
-                max_uses.eq(command.max_uses), override_join_mesh.eq(command.join_mesh))).execute(conn)?;
+                max_uses.eq(command.max_uses), override_join_mesh.eq(command.join_mesh),
+                mesh_group.eq(command.group.map(|group| group.as_str())))).execute(conn)?;
         }
         // ponytail: lifetime retries retain one row/request; prune only with an explicit retry-window contract.
         diesel::sql_query("INSERT INTO application_kv (key, value) VALUES (?, json_object('fingerprint', ?, 'result', ?))")
@@ -566,6 +576,49 @@ pub(crate) fn move_mesh_wireguard(
     Ok(())
 }
 
+/// Apply family changes without touching links for unchanged families.
+pub(crate) fn change_mesh_wireguard_families(
+    conn: &mut SqliteConnection,
+    mesh: &crate::models::MeshGroup,
+    previous: &[bool],
+    sharing: Option<bool>,
+    at: chrono::NaiveDateTime,
+) -> QueryResult<()> {
+    use crate::schema::{mesh_group_memberships as mm, tunnel_intents as ti, wireguard_tunnels as wg};
+    let families = mesh.endpoint_families();
+    for &ipv6 in previous.iter().filter(|family| !families.contains(family)) {
+        diesel::delete(ti::table.filter(ti::kind.eq("mesh")).filter(ti::mesh_id.eq(mesh.id))
+            .filter(ti::tunnel_id.eq_any(wg::table.filter(wg::endpoint_ipv6.eq(ipv6)).select(wg::id))))
+            .execute(conn)?;
+    }
+    move_mesh_wireguard(conn, mesh, sharing, at)?;
+    let added: Vec<_> = families.iter().copied().filter(|family| !previous.contains(family)).collect();
+    if added.is_empty() { return Ok(()); }
+    let members = mm::table.filter(mm::mesh_group_id.eq(mesh.id)).order(mm::node_id)
+        .select((mm::node_id, mm::mesh_group)).load::<(i32, Option<String>)>(conn)?;
+    let share = mesh_tunnel_sharing(conn, mesh.id)?;
+    for (index, (a, group_a)) in members.iter().enumerate() {
+        for (b, group_b) in &members[index + 1..] {
+            if mesh.topology == "bipartite" && (group_a.is_none() || group_b.is_none() || group_a == group_b) {
+                continue;
+            }
+            for &ipv6 in &added { attach_mesh_wireguard(conn, mesh, share, (*a, *b), ipv6, at)?; }
+        }
+    }
+    Ok(())
+}
+
+fn attach_mesh_wireguard(conn: &mut SqliteConnection, mesh: &crate::models::MeshGroup, share: bool,
+    (a, b): (i32, i32), ipv6: bool, at: chrono::NaiveDateTime) -> QueryResult<()> {
+    let mtu = mesh.auto_wireguard_mtu;
+    let existing = if share { shareable_wireguard(conn, a, b, mtu, ipv6, mesh.auto_wireguard_faketcp)? } else { None };
+    let id = match existing {
+        Some(id) => id,
+        None => create_wireguard_tunnel_at(conn, a, b, mtu, ipv6, at)?,
+    };
+    attach_wireguard_intent(conn, id, "mesh", mesh.id)
+}
+
 fn shareable_wireguard(
     conn: &mut SqliteConnection,
     a: i32,
@@ -690,18 +743,30 @@ pub(crate) fn l2tp_v2_rows(conn: &mut SqliteConnection) -> Result<Vec<L2tpV2Row>
 }
 
 /// Last report from the node's authenticated control identity; absence means unknown.
-pub(crate) fn feature_support(conn: &mut SqliteConnection, node: i32) -> QueryResult<Option<cat4igp_shared::control::FeatureSupport>> {
-    #[derive(QueryableByName)]
-    struct Value { #[diesel(sql_type = diesel::sql_types::Text)] value: String }
-    let value = diesel::sql_query("SELECT value FROM application_kv WHERE key=?")
-        .bind::<diesel::sql_types::Text, _>(format!("features/{node}"))
-        .get_result::<Value>(conn).optional()?;
-    value.map(|v| serde_json::from_str(&v.value).map_err(|e| diesel::result::Error::DeserializationError(Box::new(e)))).transpose()
+fn reported<T: serde::de::DeserializeOwned>(conn: &mut SqliteConnection, node: i32) -> QueryResult<Option<T>> {
+    use crate::schema::application_kv::dsl::*;
+    application_kv.find(format!("features/{node}")).select(value).first::<String>(conn).optional()?
+        .map(|raw| serde_json::from_str(&raw).map_err(|e| diesel::result::Error::DeserializationError(Box::new(e)))).transpose()
 }
 
+pub(crate) fn feature_support(conn: &mut SqliteConnection, node: i32) -> QueryResult<Option<cat4igp_shared::control::FeatureSupport>> {
+    reported(conn, node)
+}
+
+pub(crate) fn client_report(conn: &mut SqliteConnection, node: i32) -> QueryResult<Option<cat4igp_shared::control::ClientReport>> {
+    reported(conn, node)
+}
+
+#[cfg(test)]
 pub(crate) fn set_feature_support(conn: &mut SqliteConnection, node: i32, features: cat4igp_shared::control::FeatureSupport) -> QueryResult<()> {
-    let value = serde_json::to_string(&features).map_err(|e| diesel::result::Error::SerializationError(Box::new(e)))?;
-    diesel::sql_query("INSERT INTO application_kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    let mut report = client_report(conn, node)?.unwrap_or_default();
+    report.features = features;
+    save_client_report(conn, node, &report)
+}
+
+pub(crate) fn save_client_report(conn: &mut SqliteConnection, node: i32, report: &cat4igp_shared::control::ClientReport) -> QueryResult<()> {
+    let value = serde_json::to_string(report).map_err(|e| diesel::result::Error::SerializationError(Box::new(e)))?;
+    diesel::sql_query("INSERT INTO application_kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE application_kv.value<>excluded.value")
         .bind::<diesel::sql_types::Text, _>(format!("features/{node}"))
         .bind::<diesel::sql_types::Text, _>(value).execute(conn)?;
     Ok(())
@@ -834,6 +899,7 @@ pub fn topology_snapshot(
         l2tp_tunnels,
         l2tp_v2_tunnels,
         l2tp_availability: None,
+        openvpn_tunnels: crate::openvpn::snapshot(conn, node_id_val)?,
     })
 }
 
@@ -906,6 +972,8 @@ pub struct EnrollmentCommand {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnrollmentAllocation {
     pub membership: Option<(i32, i32)>, // (explicit row ID, mesh ID)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub tunnels: Vec<(i32, i32, i32, bool)>, // (ID, peer, MTU, IPv6)
 }
 
@@ -915,12 +983,11 @@ pub fn prepare_enrollment_allocation(
     invitation: &str,
 ) -> Result<EnrollmentAllocation, diesel::result::Error> {
     use crate::schema::{invites, mesh_group_memberships as mm};
-    let mesh = invites::table
+    let (mesh, group) = invites::table
         .filter(invites::code.eq(invitation))
-        .select(invites::override_join_mesh)
-        .first::<Option<i32>>(conn)
-        .optional()?
-        .flatten();
+        .select((invites::override_join_mesh, invites::mesh_group))
+        .first::<(Option<i32>, Option<String>)>(conn)
+        .optional()?.unwrap_or_default();
     let mesh = match mesh.filter(|id| *id != 0) {
         Some(id) => crate::schema::mesh_groups::table
             .find(id)
@@ -930,6 +997,7 @@ pub fn prepare_enrollment_allocation(
     };
     let mut allocation = EnrollmentAllocation {
         membership: None,
+        group: None,
         tunnels: vec![],
     };
     if let Some(mesh) = mesh {
@@ -940,18 +1008,17 @@ pub fn prepare_enrollment_allocation(
             .checked_add(1)
             .ok_or(diesel::result::Error::RollbackTransaction)?;
         allocation.membership = Some((membership, mesh.id));
+        allocation.group = group;
         if mesh.auto_wireguard {
             let mut id = next_management_id(conn, "tunnel")? - 1;
-            let mut peers = get_mesh_members(conn, mesh.id)?;
-            peers.sort_by_key(|peer| peer.id);
-            for peer in peers {
+            for peer in mesh_peer_ids(conn, mesh.id, allocation.group.as_deref())? {
                 for &ipv6 in mesh.endpoint_families() {
                     id = id
                         .checked_add(1)
                         .ok_or(diesel::result::Error::RollbackTransaction)?;
                     allocation
                         .tunnels
-                        .push((id, peer.id, mesh.auto_wireguard_mtu, ipv6));
+                        .push((id, peer, mesh.auto_wireguard_mtu, ipv6));
                 }
             }
         }
@@ -1040,27 +1107,24 @@ pub fn apply_enrollment(
         }
         let inv = invites::table.filter(invites::code.eq(&request.invitation_code)).select(Invite::as_select()).first::<Invite>(conn).optional()?;
         let mesh = inv.as_ref().and_then(|inv| inv.override_join_mesh).filter(|id| *id != 0);
-        let mesh_valid = match mesh {
-            Some(mesh_id) => crate::schema::mesh_groups::table.find(mesh_id).first::<crate::models::MeshGroup>(conn).optional()?.is_some(),
-            None => true,
+        let group = inv.as_ref().and_then(|inv| inv.mesh_group.as_deref());
+        let mesh = mesh.map(|id| crate::schema::mesh_groups::table.find(id).first::<crate::models::MeshGroup>(conn).optional()).transpose()?;
+        let mesh_valid = match &mesh {
+            Some(Some(mesh)) => valid_mesh_group(&mesh.topology, group),
+            Some(None) => false,
+            None => group.is_none(),
         };
+        let mesh = mesh.flatten();
         let allocation_valid = if mesh_valid {
-            let expected = match mesh {
-                Some(id) => {
-                    let group = crate::schema::mesh_groups::table.find(id).first::<crate::models::MeshGroup>(conn)?;
-                    let mut peers = get_mesh_members(conn, id)?;
-                    peers.sort_by_key(|peer| peer.id);
-                    let mtu = group.auto_wireguard_mtu;
-                    let families = group.endpoint_families();
-                    peers.into_iter().flat_map(|peer| families.iter()
-                        .map(move |&ipv6| (peer.id, mtu, ipv6))).collect::<Vec<_>>()
-                }
-                None => vec![],
-            };
+            let expected = if let Some(mesh) = &mesh {
+                mesh_peer_ids(conn, mesh.id, group)?.into_iter().flat_map(|peer|
+                    mesh.endpoint_families().iter().map(move |&ipv6| (peer, mesh.auto_wireguard_mtu, ipv6))).collect::<Vec<_>>()
+            } else { vec![] };
             let mut ids = std::collections::BTreeSet::new();
             let next_tunnel = next_management_id(conn, "tunnel")?;
             command.node_id >= next_management_id(conn, "node")? && !command.auth_key.is_empty()
-                && command.allocation.membership.map(|(id, mesh)| (id > 0, mesh)) == mesh.map(|mesh| (true, mesh))
+                && command.allocation.membership.map(|(id, mesh)| (id > 0, mesh)) == mesh.as_ref().map(|mesh| (true, mesh.id))
+                && command.allocation.group.as_deref() == group
                 && command.allocation.tunnels.iter().map(|&(_, peer, mtu, ipv6)| (peer, mtu, ipv6)).collect::<Vec<_>>() == expected
                 && command.allocation.tunnels.iter().all(|&(id, _, _, _)| id >= next_tunnel && ids.insert(id))
         } else { false };
@@ -1077,7 +1141,7 @@ pub fn apply_enrollment(
         let mut snapshots = vec![];
         let response = if control_identity_for_peer(conn, &request.client_peer_id).optional()?.is_some() {
             ControlResponse::Rejected("control identity already enrolled".into())
-        } else if let Some(inv) = inv.filter(|inv| {
+        } else if let Some(inv) = inv.as_ref().filter(|inv| {
             allocation_valid && allocation_available && inv.expires_at.is_none_or(|expiry| expiry > command.applied_at)
                 && inv.max_uses.is_none_or(|max| inv.used_count < max)
         }) {
@@ -1094,6 +1158,7 @@ pub fn apply_enrollment(
                     crate::schema::mesh_group_memberships::mesh_group_id.eq(mesh_id),
                     crate::schema::mesh_group_memberships::node_id.eq(command.node_id),
                     crate::schema::mesh_group_memberships::created_at.eq(command.applied_at),
+                    crate::schema::mesh_group_memberships::mesh_group.eq(group),
                 )).execute(conn)?;
             }
             for &(id, peer, mtu, ipv6) in &command.allocation.tunnels {
@@ -1108,10 +1173,12 @@ pub fn apply_enrollment(
                         .bind::<diesel::sql_types::Integer,_>(id).bind::<diesel::sql_types::Integer,_>(mesh_id).execute(conn)?;
                 }
             }
+            let mut affected: std::collections::BTreeSet<_> = tunnel_node_ids_for_node(conn, command.node_id)?.into_iter().collect();
             if command.allocation.membership.is_some() {
                 crate::mesh_l2tp::reconcile(conn, Some(command.node_id))?;
+                affected.extend(crate::mesh_openvpn::reconcile(conn, Some(command.node_id), command.applied_at)?);
             }
-            for node_id in tunnel_node_ids_for_node(conn, command.node_id)? {
+            for node_id in affected {
                 let revision = bump_control_revision_at(conn, node_id, command.applied_at)?;
                 snapshots.push(topology_snapshot(conn, node_id, revision)?);
             }
@@ -1319,6 +1386,22 @@ pub fn tunnel_node_ids_for_node(
     Ok(node_ids)
 }
 
+pub(crate) fn valid_mesh_group(topology: &str, group: Option<&str>) -> bool {
+    matches!((topology, group), ("full", None) | ("bipartite", Some("a" | "b")))
+}
+
+pub(crate) fn mesh_group_error(topology: &str) -> &'static str {
+    if topology == "bipartite" { "A/B mesh group requires group A or B" } else { "full-mesh group does not take an A/B group" }
+}
+
+fn mesh_peer_ids(conn: &mut SqliteConnection, mesh: i32, group: Option<&str>) -> QueryResult<Vec<i32>> {
+    use crate::schema::{mesh_group_memberships as members, nodes};
+    let mut peers = members::table.inner_join(nodes::table.on(members::node_id.eq(nodes::id)))
+        .filter(members::mesh_group_id.eq(mesh)).select(members::node_id).order(members::node_id).into_boxed();
+    if let Some(group) = group { peers = peers.filter(members::mesh_group.ne(group)); }
+    peers.load(conn)
+}
+
 pub fn get_mesh_members(
     conn: &mut SqliteConnection,
     mesh_id_val: i32,
@@ -1360,6 +1443,7 @@ pub fn join_mesh(
         conn,
         node_id_val,
         mesh_id_val,
+        None,
         chrono::Utc::now().naive_utc(),
     )
 }
@@ -1368,6 +1452,7 @@ pub(crate) fn join_mesh_at(
     conn: &mut SqliteConnection,
     node_id_val: i32,
     mesh_id_val: i32,
+    group: Option<cat4igp_shared::rest::operator::MeshGroup>,
     applied_at: chrono::NaiveDateTime,
 ) -> Result<(), diesel::result::Error> {
     use crate::schema::mesh_group_memberships;
@@ -1379,9 +1464,9 @@ pub(crate) fn join_mesh_at(
         .first::<crate::models::MeshGroup>(conn)
         .optional()?;
 
-    if mesh_exists.is_none() {
-        return Err(diesel::result::Error::NotFound);
-    }
+    let mesh = mesh_exists.ok_or(diesel::result::Error::NotFound)?;
+    let group = group.map(|group| group.as_str());
+    if !valid_mesh_group(&mesh.topology, group) { return Err(diesel::result::Error::RollbackTransaction); }
 
     let new_membership = crate::models::NewMeshGroupMembership {
         mesh_group_id: mesh_id_val,
@@ -1389,7 +1474,7 @@ pub(crate) fn join_mesh_at(
     };
 
     if diesel::insert_into(mesh_group_memberships::table)
-        .values((&new_membership, mgm_dsl::created_at.eq(applied_at)))
+        .values((&new_membership, mgm_dsl::created_at.eq(applied_at), mgm_dsl::mesh_group.eq(group)))
         .on_conflict((mgm_dsl::mesh_group_id, mgm_dsl::node_id))
         .do_nothing()
         .execute(conn)? == 0
@@ -1397,26 +1482,14 @@ pub(crate) fn join_mesh_at(
         return Ok(());
     }
 
-    // should be safe to unwrap here
-    let mesh = mesh_exists.unwrap();
-
     if mesh.auto_wireguard {
-        let mut peer_nodes = get_mesh_members(conn, mesh_id_val)?;
-        peer_nodes.sort_by_key(|peer| peer.id);
+        let peers = mesh_peer_ids(conn, mesh_id_val, group)?;
         let share = mesh_tunnel_sharing(conn, mesh_id_val)?;
 
-        for peer in peer_nodes {
-            if peer.id != node_id_val {
+        for peer in peers {
+            if peer != node_id_val {
                 for &ipv6 in mesh.endpoint_families() {
-                    let mtu = mesh.auto_wireguard_mtu;
-                    let existing = if share {
-                        shareable_wireguard(conn, node_id_val, peer.id, mtu, ipv6, mesh.auto_wireguard_faketcp)?
-                    } else { None };
-                    let id = match existing {
-                        Some(id) => id,
-                        None => create_wireguard_tunnel_at(conn, node_id_val, peer.id, mtu, ipv6, applied_at)?,
-                    };
-                    attach_wireguard_intent(conn, id, "mesh", mesh_id_val)?;
+                    attach_mesh_wireguard(conn, &mesh, share, (node_id_val, peer), ipv6, applied_at)?;
                 }
             }
         }
