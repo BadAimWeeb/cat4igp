@@ -1277,6 +1277,7 @@ struct Web {
     inventory_events: tokio::sync::watch::Receiver<()>,
     inventory_subscribers: Arc<tokio::sync::Semaphore>,
     enrollment_links: Arc<std::sync::Mutex<enrollment_link::Store>>,
+    enrollment_endpoints: tokio::sync::watch::Receiver<Vec<String>>,
 }
 
 // A trusted proxy must replace (not append to) X-Real-IP with the actual client IP.
@@ -1553,7 +1554,10 @@ async fn logout(State(web): State<Web>, headers: HeaderMap) -> Response {
 
 async fn inventory(State(web): State<Web>) -> Response {
     match send(&web.jobs, Operation::Inventory).await {
-        Ok(value) => Json(value).into_response(),
+        Ok(mut value) => {
+            value["enrollment_endpoints"] = serde_json::json!(*web.enrollment_endpoints.borrow());
+            Json(value).into_response()
+        }
         Err(_) => failure(
             StatusCode::SERVICE_UNAVAILABLE,
             "authoritative state unavailable",
@@ -1744,7 +1748,7 @@ fn localhost_http_requires_matching_authority() {
     validate_keys(&keys).unwrap();
 }
 
-pub(crate) async fn router(jobs: crate::DatabaseSender, inventory_events: tokio::sync::watch::Receiver<()>) -> Result<Router, Error> {
+pub(crate) async fn router(jobs: crate::DatabaseSender, inventory_events: tokio::sync::watch::Receiver<()>, enrollment_endpoints: tokio::sync::watch::Receiver<Vec<String>>) -> Result<Router, Error> {
     let Some(keys) = load_keys()? else { return Ok(Router::new()); };
     let trusted_proxy = match std::env::var("ADMIN_TRUSTED_PROXY_IP") {
         Ok(value) => Some(value.parse::<IpAddr>().map_err(|_| "invalid ADMIN_TRUSTED_PROXY_IP")?),
@@ -1787,10 +1791,10 @@ pub(crate) async fn router(jobs: crate::DatabaseSender, inventory_events: tokio:
         )
         .await?;
     }
-    Ok(web_router(jobs, keys, trusted_proxy, inventory_events))
+    Ok(web_router(jobs, keys, trusted_proxy, inventory_events, enrollment_endpoints))
 }
 
-fn web_router(jobs: crate::DatabaseSender, keys: impl Into<Arc<Keys>>, trusted_proxy: Option<IpAddr>, inventory_events: tokio::sync::watch::Receiver<()>) -> Router {
+fn web_router(jobs: crate::DatabaseSender, keys: impl Into<Arc<Keys>>, trusted_proxy: Option<IpAddr>, inventory_events: tokio::sync::watch::Receiver<()>, enrollment_endpoints: tokio::sync::watch::Receiver<Vec<String>>) -> Router {
     let web = Web {
         jobs,
         keys: keys.into(),
@@ -1800,6 +1804,7 @@ fn web_router(jobs: crate::DatabaseSender, keys: impl Into<Arc<Keys>>, trusted_p
         inventory_events,
         inventory_subscribers: Arc::new(tokio::sync::Semaphore::new(32)),
         enrollment_links: enrollment_link::Store::shared(),
+        enrollment_endpoints,
     };
     Router::new()
         .route("/login", post(login))
@@ -1833,6 +1838,7 @@ pub(crate) async fn test_gateway(
             keys,
             None,
             tokio::sync::watch::channel(()).1,
+            tokio::sync::watch::channel(Vec::new()).1,
         ),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2068,7 +2074,7 @@ mod tests {
         async fn start(
             jobs: crate::DatabaseSender,
         ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-            let app = Router::new().nest("/admin", router(jobs, tokio::sync::watch::channel(()).1).await.unwrap());
+            let app = Router::new().nest("/admin", router(jobs, tokio::sync::watch::channel(()).1, tokio::sync::watch::channel(Vec::new()).1).await.unwrap());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {

@@ -330,15 +330,18 @@ function EnrollmentLink({ prepared, failed }: {
 
 function EnrollmentBundle({
   code,
+  endpoints,
   failed,
 }: {
   code: string;
+  endpoints?: string[];
   failed: (error: unknown) => void;
 }) {
   const active = useRef(false);
   const [preparing, setPreparing] = useState(false);
   const [link, setLink] = useState<PreparedLink>();
   const [error, setError] = useState("");
+  const [editedEndpoints, setEditedEndpoints] = useState<string>();
   const canEncrypt = Boolean(globalThis.crypto?.subtle);
   const adminHttps = location.protocol === "https:";
 
@@ -438,9 +441,11 @@ function EnrollmentBundle({
           minRows={2}
           margin="normal"
           name="endpoints"
+          value={editedEndpoints ?? endpoints?.join("\n") ?? ""}
+          onChange={event => setEditedEndpoints(event.target.value)}
           label="Controller TCP endpoints"
           placeholder="mesh.example:443"
-          helperText="One per line: hostname:port, IPv4:port, or [IPv6]:port. Use the actual port the joining node can reach."
+          helperText="One per line: hostname:port, IPv4:port, or [IPv6]:port. Edit the suggestions if the client needs a different address or forwarded port."
           spellCheck={false}
         />
         <div className="actions">
@@ -491,10 +496,12 @@ function EnrollmentBundle({
 
 export function InviteCode({
   code,
+  endpoints,
   failed,
   dismiss,
 }: {
   code: string;
+  endpoints?: string[];
   failed: (error: unknown) => void;
   dismiss: () => void;
 }) {
@@ -532,7 +539,7 @@ export function InviteCode({
       <Button variant="outlined" onClick={dismiss}>
         Dismiss code
       </Button>
-      <EnrollmentBundle key={code} code={code} failed={failed} />
+      <EnrollmentBundle key={code} code={code} endpoints={endpoints} failed={failed} />
     </Paper>
   );
 }

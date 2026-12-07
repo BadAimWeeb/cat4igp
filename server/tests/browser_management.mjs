@@ -145,6 +145,7 @@ try {
     const inviteRows = `document.querySelector('.inventory tbody').rows.length`;
     const before = await evaluate(inviteRows);
     await labels(field);
+    assert.equal(await evaluate(`document.querySelector('${field}').value`), config.enrollment_endpoints ?? '');
     assert.equal(await evaluate(`Array.from(document.querySelectorAll('.secret label')).find(l => l.textContent === 'Join command').control.value`), join);
     const secretField = label => `Array.from(document.querySelectorAll('.secret label')).find(l => l.textContent === ${JSON.stringify(label)})?.control.value`;
     const setField = (name, value) => evaluate(`(() => {
@@ -242,6 +243,9 @@ try {
       await click('Copy join command');
       assert.equal(await evaluate('window.copiedJoinCommand === ' + JSON.stringify(join)), true);
       await fill('mesh.example:0');
+      await click('Refresh');
+      await wait(`document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+      assert.equal(await evaluate(`document.querySelector('${field}').value`), 'mesh.example:0');
       await click('Download enrollment bundle');
       await wait(`!!document.querySelector('.secret [role=alert]')`);
       assert.equal(await evaluate('!!window.checkBundleDownload'), false);

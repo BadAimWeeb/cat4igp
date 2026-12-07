@@ -831,6 +831,7 @@ export function App() {
               {code && (
                 <InviteCode
                   code={code}
+                  endpoints={data?.enrollment_endpoints}
                   failed={failed}
                   dismiss={() => setCode("")}
                 />

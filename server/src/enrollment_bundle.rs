@@ -3,7 +3,7 @@ use diesel::{Connection, SqliteConnection, prelude::*};
 use libp2p::{PeerId, identity};
 use std::{env, ffi::{OsStr, OsString}, io::{self, Read}, net::{IpAddr, SocketAddr}};
 
-fn addresses(endpoints: &[impl AsRef<OsStr>], peer: PeerId) -> Result<Vec<String>, String> {
+pub(super) fn addresses(endpoints: &[impl AsRef<OsStr>], peer: PeerId) -> Result<Vec<String>, String> {
     if !(1..=16).contains(&endpoints.len()) {
         return Err("provide 1–16 endpoints as hostname:port, IPv4:port, or [IPv6]:port".into());
     }

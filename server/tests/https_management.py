@@ -245,6 +245,10 @@ def main():
                        CONTROL_PRIVATE_NETWORK_KEY="/key/swarm/psk/1.0.0/\n/base16/\n" + secrets.token_hex(32),
                        ADMIN_JWT_CONFIG_FILE=str(tmp / "jwt.json"),
                        ADMIN_BOOTSTRAP_FILE=str(tmp / "bootstrap.json"))
+            if args.browser_enrollment_bundle:
+                env["CONTROL_ADVERTISE_ENDPOINTS"] = "prefill.example:9443, [2001:db8::42]:9000"
+            elif index == 1:
+                env["CONTROL_ADVERTISE_ENDPOINTS"] = "off"
             log = cleanup.enter_context((tmp / f"server-{index}.log").open("wb"))
             subprocess.run([binary, "migrate"], cwd=tmp, env=env, stdout=log, stderr=log, check=True)
             process = subprocess.Popen([binary], cwd=tmp, env=env, stdout=log, stderr=log)
@@ -262,7 +266,7 @@ def main():
         backend[0] = ports[0]
         if args.browser_enrollment_bundle:
             secret_file(tmp / "browser.json", {"origin": origin, "cross_origin": cross_origin,
-                        **credentials, "ca": str(tmp / "ca.pem")})
+                        **credentials, "ca": str(tmp / "ca.pem"), "enrollment_endpoints": "prefill.example:9443\n[2001:db8::42]:9000"})
             subprocess.run(["node", ROOT / "server/tests/browser_management.mjs", tmp / "browser.json",
                             "--enrollment-bundle"], check=True, timeout=45)
             return
@@ -336,6 +340,7 @@ def main():
             print("PASS: independent HTTP client with valid session + cross-site Origin JSON action 403; session still 200 (not a browser CORS test)")
         request("/admin/actions", 415, action, {**mutation, "Content-Type": "text/plain"})
         assert not json.loads(request("/admin/inventory", 200)[1])["meshes"]
+        assert json.loads(request("/admin/inventory", 200)[1])["enrollment_endpoints"] == [], "loopback listener must not be suggested"
         with subscribe() as stream:
             first = json.loads(request("/admin/actions", 200, action, mutation)[1])
             assert stream.readline() == b"event: inventory\n"
@@ -349,6 +354,7 @@ def main():
         backend[0] = ports[1]
         request("/admin/me", 200)  # Same cookie, same origin, independent controller process.
         assert not json.loads(request("/admin/inventory", 200)[1])["meshes"]
+        assert json.loads(request("/admin/inventory", 200)[1])["enrollment_endpoints"] == [], "disabled announcements must stay empty"
         request("/admin/status", 200)
         def signed_token(iat, exp):
             def encode(value):

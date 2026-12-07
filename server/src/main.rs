@@ -1,4 +1,5 @@
 mod admin;
+mod control_endpoints;
 mod enrollment_bundle;
 mod tunnel;
 mod wireguard_ipv4;
@@ -464,9 +465,11 @@ async fn run_control_plane(
     jobs: DatabaseSender,
     work: tokio::sync::mpsc::Receiver<DatabaseJob>,
     inventory_events: tokio::sync::watch::Sender<()>,
+    advertised_endpoints: tokio::sync::watch::Sender<Vec<String>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listen_address = env::var("CONTROL_BIND_MULTIADDR")?;
     let keypair = control_keypair()?;
+    let mut announcements = control_endpoints::Announcements::from_env(keypair.public().to_peer_id())?;
     let network_id = control_network_id()?;
     let private_network_key_text = env::var("CONTROL_PRIVATE_NETWORK_KEY")
         .map_err(|_| "CONTROL_PRIVATE_NETWORK_KEY must contain a libp2p PSK key file")?;
@@ -498,6 +501,10 @@ async fn run_control_plane(
         SwarmConfig::with_tokio_executor(),
     );
     swarm.listen_on(listen_address.parse()?)?;
+    let (endpoints, addresses) = announcements.initial();
+    for address in addresses { swarm.add_external_address(address.clone()); }
+    advertised_endpoints.send_replace(endpoints.to_vec());
+    let endpoint_events = inventory_events.clone();
 
     // Bound the serialized local SQL queue to 32 waiting, 1 active and 32 completed jobs.
     let (completed, mut results) = tokio::sync::mpsc::channel(DATABASE_QUEUE_CAPACITY);
@@ -531,6 +538,18 @@ async fn run_control_plane(
         event = swarm.select_next_some() => match event {
             libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
                 eprintln!("[control] listening on {address}");
+                if let Some(endpoints) = announcements.update_listener(&address, true) {
+                    swarm.add_external_address(address);
+                    advertised_endpoints.send_replace(endpoints);
+                    endpoint_events.send_replace(());
+                }
+            }
+            libp2p::swarm::SwarmEvent::ExpiredListenAddr { address, .. } => {
+                if let Some(endpoints) = announcements.update_listener(&address, false) {
+                    swarm.remove_external_address(&address);
+                    advertised_endpoints.send_replace(endpoints);
+                    endpoint_events.send_replace(());
+                }
             }
             libp2p::swarm::SwarmEvent::Behaviour(ControlBehaviourEvent::RequestResponse(
                 request_response::Event::Message {
@@ -736,13 +755,14 @@ async fn main() -> Result<(), String> {
     }
     let (jobs, work) = tokio::sync::mpsc::channel(DATABASE_QUEUE_CAPACITY);
     let (changes, inventory_events) = tokio::sync::watch::channel(());
+    let (advertised_endpoints, enrollment_endpoints) = tokio::sync::watch::channel(Vec::new());
     let control_jobs = jobs.clone();
     let mut control = tokio::spawn(async move {
-        run_control_plane(control_jobs, work, changes)
+        run_control_plane(control_jobs, work, changes, advertised_endpoints)
             .await
             .map_err(|e| e.to_string())
     });
-    let app = match router::make_router(jobs.clone(), inventory_events).await {
+    let app = match router::make_router(jobs.clone(), inventory_events, enrollment_endpoints).await {
         Ok(app) => app,
         Err(error) => {
             control.abort();

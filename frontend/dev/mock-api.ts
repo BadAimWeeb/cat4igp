@@ -69,6 +69,7 @@ export function createMockApi({ expanded = false } = {}) {
   const demoPin = (id: number) => Array(32).fill(id.toString(16).padStart(2, "0")).join(":");
   const inventory: Inventory = {
     server_features: { wireguard: true, l2tp_v2: true, l2tp_v3: true, faketcp: true, fec: true, openvpn: { role: "controller" }, openvpn_dns: true },
+    enrollment_endpoints: ["controller.example:9000"],
     nodes: [1, 2, 3].map((id) => ({
       id,
       name: ["edge-london", "edge-tokyo", "lab-offline"][id - 1],

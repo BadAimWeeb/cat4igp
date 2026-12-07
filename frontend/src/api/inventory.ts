@@ -82,6 +82,7 @@ type OpenvpnTunnel = {
 };
 export type Inventory = {
   server_features?: Features;
+  enrollment_endpoints?: string[];
   nodes: Node[];
   meshes: Mesh[];
   memberships: Membership[];
@@ -171,6 +172,10 @@ export function inventoryFrom(value: unknown): Inventory {
     throw new Error("Invalid inventory response.");
   const data = value as Record<string, unknown>;
   if (data.server_features !== undefined && !features(data.server_features)) throw new Error("Invalid server feature flags.");
+  const endpoints = data.enrollment_endpoints;
+  if (endpoints !== undefined && (!Array.isArray(endpoints) || endpoints.length > 16 || !endpoints.every(text))) {
+    throw new Error("Invalid enrollment endpoint suggestions.");
+  }
   if (
     !rows(
       data.nodes,

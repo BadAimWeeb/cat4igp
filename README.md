@@ -112,8 +112,10 @@ then start `cat4igp-client` with `systemctl`, `rc-service`, or
 `cat4igp-client daemon` explicitly.
 
 Create an invite in the controller Admin GUI and download its enrollment bundle.
-Use the TCP control endpoint reachable from the client, including any forwarded
-port. Transfer the bundle securely, then run with the client daemon running:
+The form prefills public libp2p TCP listeners, without probing reachability.
+Set `CONTROL_ADVERTISE_ENDPOINTS=mesh.example:443,[2001:db8::10]:9000` to override
+them, or `CONTROL_ADVERTISE_ENDPOINTS=off` to disable announcements.
+Transfer the bundle securely, then run with the client daemon running:
 
 ```sh
 cat4igp-client register-bundle --bundle ./cat4igp-enrollment.json
