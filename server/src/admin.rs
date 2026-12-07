@@ -1998,8 +1998,10 @@ mod tests {
             inventory["tunnels"],
             serde_json::json!([
                 {"id":1,"node_id_peer1":1,"node_id_peer2":2,"endpoint_peer1":null,"endpoint_peer2":"[2001:db8::2]:1234","ipv6":true,"mtu":1420,"refresh_mode":"current",
+                    "peer1_answered":"Unanswered","peer2_answered":"Unanswered",
                     "intents":[{"kind":"legacy","mesh_id":null},{"kind":"manual","mesh_id":null},{"kind":"mesh","mesh_id":1}]},
-                {"id":2,"node_id_peer1":2,"node_id_peer2":2,"endpoint_peer1":"192.0.2.1:42","endpoint_peer2":null,"ipv6":false,"mtu":1280,"refresh_mode":"current","intents":[]}
+                {"id":2,"node_id_peer1":2,"node_id_peer2":2,"endpoint_peer1":"192.0.2.1:42","endpoint_peer2":null,"ipv6":false,"mtu":1280,"refresh_mode":"current",
+                    "peer1_answered":"Unanswered","peer2_answered":"Unanswered","intents":[]}
             ])
         );
         let command = Mutation {

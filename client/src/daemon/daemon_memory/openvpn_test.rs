@@ -161,13 +161,13 @@ async fn unproven_cleanup_is_retained_and_shutdown_continues() {
 }
 
 #[tokio::test]
-async fn unconfigured_backend_fails_closed() {
-    let memory = DaemonMemory::new(ClientConfig::default());
+async fn disabled_backend_fails_closed() {
+    let memory = DaemonMemory::new(ClientConfig { openvpn: Some(OpenvpnConfig { enabled: false, ..automatic() }), ..Default::default() });
     assert_eq!(memory.openvpn_fingerprint(), None);
     let mut info = spec(listener("0.0.0.0"), OpenvpnDevice::Tun);
     info.transport = OpenvpnTransport::Listener { bind: "0.0.0.0:51820".parse().unwrap() };
     let error = memory.reconcile_openvpn(&snapshot(vec![info])).await.unwrap_err();
-    assert!(error.contains("OpenVPN 7") && error.contains("not configured"), "{error}");
+    assert!(error.contains("OpenVPN 7") && error.contains("disabled in client configuration"), "{error}");
     assert!(ids(&memory).await.is_empty());
 }
 
@@ -189,11 +189,11 @@ async fn snapshot_conflicts_are_rejected_before_probing() {
     let mut out_of_range = first.clone();
     out_of_range.transport = OpenvpnTransport::Listener { bind: "0.0.0.0:52000".parse().unwrap() };
     assert!(memory.reconcile_openvpn(&snapshot(vec![out_of_range])).await.unwrap_err().contains("outside tcp_port_range"));
-    let memory_without_backend = DaemonMemory::new(ClientConfig::default());
+    let memory_without_backend = DaemonMemory::new(ClientConfig { openvpn: Some(OpenvpnConfig { enabled: false, ..automatic() }), ..Default::default() });
     for port in [51820, 51999] {
         let mut allowed = first.clone();
         allowed.transport = OpenvpnTransport::Listener { bind: (Ipv4Addr::UNSPECIFIED, port).into() };
-        assert!(memory_without_backend.reconcile_openvpn(&snapshot(vec![allowed])).await.unwrap_err().contains("not configured"),
+        assert!(memory_without_backend.reconcile_openvpn(&snapshot(vec![allowed])).await.unwrap_err().contains("disabled in client configuration"),
             "TCP port {port} must pass range checks despite sharing the UDP range");
     }
 
