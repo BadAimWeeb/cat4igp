@@ -9,13 +9,21 @@ use libp2p::{
     gossipsub, noise,
     pnet::{PnetConfig, PreSharedKey},
     request_response::{self, json},
-    swarm::{Config as SwarmConfig, NetworkBehaviour, Swarm},
+    swarm::{
+        Config as SwarmConfig, ConnectionId, NetworkBehaviour, Swarm, SwarmEvent,
+        dial_opts::{DialOpts, PeerCondition},
+    },
     tcp, yamux,
 };
 use std::collections::{HashSet, VecDeque};
+use std::{num::NonZeroU8, time::Duration};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 const CONTROL_PROTOCOL: &str = "/cat4igp/control/1";
+const MAX_BOOTSTRAPS: NonZeroU8 = NonZeroU8::new(16).unwrap();
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(NetworkBehaviour)]
 struct ControlBehaviour {
@@ -64,11 +72,50 @@ impl Drop for Worker {
     }
 }
 
-enum Command {
-    Request(
-        ControlRequest,
-        oneshot::Sender<Result<ControlResponse, String>>,
-    ),
+type Reply = oneshot::Sender<Result<ControlResponse, String>>;
+
+struct Command {
+    request: ControlRequest,
+    reply: Reply,
+}
+
+enum Pending {
+    Connecting(Command),
+    Sent(request_response::OutboundRequestId, Reply),
+}
+
+fn finish(pending: &mut Option<Pending>, result: Result<ControlResponse, String>) {
+    if let Some(Pending::Connecting(Command { reply, .. }) | Pending::Sent(_, reply)) = pending.take() {
+        let _ = reply.send(result);
+    }
+}
+
+fn send_request(swarm: &mut Swarm<ControlBehaviour>, controller: libp2p::PeerId, command: Command) -> Pending {
+    let id = swarm.behaviour_mut().request_response.send_request(&controller, command.request);
+    Pending::Sent(id, command.reply)
+}
+
+fn dial_controller(
+    swarm: &mut Swarm<ControlBehaviour>,
+    controller: libp2p::PeerId,
+    addresses: Vec<libp2p::Multiaddr>,
+) -> Result<ConnectionId, String> {
+    let options = DialOpts::peer_id(controller)
+        .condition(PeerCondition::DisconnectedAndNotDialing)
+        .override_dial_concurrency_factor(MAX_BOOTSTRAPS)
+        .addresses(addresses)
+        .build();
+    let id = options.connection_id();
+    swarm.dial(options).map_err(|error| error.to_string())?;
+    Ok(id)
+}
+
+fn outbound_error(error: request_response::OutboundFailure) -> String {
+    match error {
+        request_response::OutboundFailure::Timeout
+        | request_response::OutboundFailure::ConnectionClosed => format!("retryable: {error}"),
+        _ => error.to_string(),
+    }
 }
 
 impl ControlPlane {
@@ -79,7 +126,7 @@ impl ControlPlane {
     pub async fn request(&self, request: ControlRequest) -> Result<ControlResponse, String> {
         let (reply, response) = oneshot::channel();
         self.0
-            .send(Command::Request(request, reply))
+            .send(Command { request, reply })
             .await
             .map_err(|_| "control plane stopped".to_string())?;
         response
@@ -118,37 +165,7 @@ pub fn start(
         .control_encryption_private_key
         .clone()
         .ok_or_else(|| "control encryption identity is not enrolled".to_string())?;
-    let keypair = config
-        .ensure_control_keypair()
-        .map_err(|error| error.to_string())?;
-    let private_network_key: PreSharedKey = config
-        .control_private_network_key
-        .as_deref()
-        .ok_or_else(|| "private control network key is not configured".to_string())?
-        .parse()
-        .map_err(|_| "invalid private control network key".to_string())?;
-    let transport = libp2p::dns::tokio::Transport::system(tcp::tokio::Transport::new(tcp::Config::default()))
-        .map_err(|error| format!("initializing controller DNS resolver: {error}"))?
-        .and_then(move |socket, _| PnetConfig::new(private_network_key).handshake(socket))
-        .upgrade(Version::V1)
-        .authenticate(noise::Config::new(&keypair).map_err(|error| error.to_string())?)
-        .multiplex(yamux::Config::default())
-        .boxed();
-    let mut swarm = Swarm::new(
-        transport,
-        ControlBehaviour {
-            request_response: json::Behaviour::new(
-                [(
-                    StreamProtocol::new(CONTROL_PROTOCOL),
-                    request_response::ProtocolSupport::Full,
-                )],
-                request_response::Config::default(),
-            ),
-            gossipsub: gossipsub(&keypair)?,
-        },
-        keypair.public().to_peer_id(),
-        SwarmConfig::with_tokio_executor(),
-    );
+    let mut swarm = control_swarm(&mut config)?;
     let topic = gossipsub::Sha256Topic::new(topology_topic(&config.control_network_id, node_id));
     swarm
         .behaviour_mut()
@@ -156,44 +173,93 @@ pub fn start(
         .subscribe(&topic)
         .map_err(|error| error.to_string())?;
     let network_id = config.control_network_id.clone();
-    let (commands, mut receiver) = mpsc::channel(16);
+    let (commands, mut receiver) = mpsc::channel::<Command>(16);
     let worker = tokio::spawn(async move {
         let mut seen = HashSet::new();
         let mut order = VecDeque::new();
-        let mut reconnect = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut reconnect = tokio::time::interval(Duration::from_secs(5));
+        reconnect.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let deadline = tokio::time::sleep(REQUEST_TIMEOUT);
+        tokio::pin!(deadline);
+        let mut dial = None;
+        let mut pending = None;
         loop {
             tokio::select! {
-                command = receiver.recv() => {
-                    let Some(Command::Request(request, reply)) = command else { break; };
-                    let Some(mut config) = current.lock().await.clone() else {
-                        let _ = reply.send(Err("control configuration unavailable".into()));
-                        continue;
+                command = receiver.recv(), if pending.is_none() => {
+                    let Some(command) = command else { break; };
+                    let connected = swarm.is_connected(&controller);
+                    let result = {
+                        let guard = current.lock().await;
+                        private_bootstraps(guard.as_ref(), controller, !connected && dial.is_none())
                     };
-                    let bootstraps = config.control_bootstrap_addresses.clone();
-                    // ponytail: one bounded RPC at a time; reuse connected streams when polling load warrants it.
-                    let result = request_to_bootstraps(&mut config, &bootstraps, request).await;
-                    let _ = reply.send(result);
-                }
-                _ = reconnect.tick() => {
-                    let guard = current.lock().await;
-                    let Some(config) = guard.as_ref() else { continue };
-                    for bootstrap in &config.control_bootstrap_addresses {
-                        if bootstrap_peer_id(bootstrap).is_ok_and(|peer| config.control_peer_authorized(peer)) {
-                          if let Ok(address) = bootstrap.parse::<libp2p::Multiaddr>() {
-                            let _ = swarm.dial(address);
-                          }
+                    if command.reply.is_closed() { continue; }
+                    let addresses = match result {
+                        Ok(addresses) => addresses,
+                        Err(error) => { let _ = command.reply.send(Err(error)); continue; }
+                    };
+                    pending = Some(if connected {
+                        send_request(&mut swarm, controller, command)
+                    } else {
+                        if dial.is_none() {
+                            match dial_controller(&mut swarm, controller, addresses) {
+                                Ok(id) => dial = Some(id),
+                                Err(error) => { let _ = command.reply.send(Err(error)); continue; }
+                            }
                         }
+                        Pending::Connecting(command)
+                    });
+                    deadline.as_mut().reset(Instant::now() + REQUEST_TIMEOUT);
+                }
+                () = &mut deadline, if pending.is_some() => {
+                    finish(&mut pending, Err("controller request timed out".into()));
+                }
+                _ = reconnect.tick(), if dial.is_none() && !swarm.is_connected(&controller) => {
+                    let guard = current.lock().await;
+                    if let Ok(addresses) = private_bootstraps(guard.as_ref(), controller, true) {
+                        dial = dial_controller(&mut swarm, controller, addresses).ok();
                     }
                 }
                 event = swarm.select_next_some() => match event {
-                    libp2p::swarm::SwarmEvent::Behaviour(ControlBehaviourEvent::RequestResponse(
+                    SwarmEvent::ConnectionEstablished { peer_id, connection_id, .. }
+                        if peer_id == controller && dial == Some(connection_id) =>
+                    {
+                        dial = None;
+                        pending = match pending.take() {
+                            Some(Pending::Connecting(command)) => {
+                                if command.reply.is_closed() { continue; }
+                                if Instant::now() >= deadline.deadline() {
+                                    let _ = command.reply.send(Err("controller request timed out".into()));
+                                    continue;
+                                }
+                                // A sent request is never requeued on connection loss.
+                                Some(send_request(&mut swarm, controller, command))
+                            }
+                            other => other,
+                        };
+                    }
+                    SwarmEvent::OutgoingConnectionError { connection_id, error, .. }
+                        if dial == Some(connection_id) =>
+                    {
+                        dial = None;
+                        if matches!(pending, Some(Pending::Connecting(_))) {
+                            finish(&mut pending, Err(format!("controller connection failed: {error}")));
+                        }
+                    }
+                    SwarmEvent::Behaviour(ControlBehaviourEvent::RequestResponse(
                         request_response::Event::Message {
                             peer,
                             message: request_response::Message::Response { request_id, response },
                             ..
                         },
-                    )) => { let _ = (peer, request_id, response); }
-                    libp2p::swarm::SwarmEvent::Behaviour(ControlBehaviourEvent::Gossipsub(
+                    )) if peer == controller && matches!(&pending, Some(Pending::Sent(id, _)) if *id == request_id) => {
+                        finish(&mut pending, Ok(response));
+                    }
+                    SwarmEvent::Behaviour(ControlBehaviourEvent::RequestResponse(
+                        request_response::Event::OutboundFailure { peer, request_id, error, .. },
+                    )) if peer == controller && matches!(&pending, Some(Pending::Sent(id, _)) if *id == request_id) => {
+                        finish(&mut pending, Err(outbound_error(error)));
+                    }
+                    SwarmEvent::Behaviour(ControlBehaviourEvent::Gossipsub(
                         gossipsub::Event::Message { message, .. },
                     )) if message.data.len() <= 64 * 1024 => {
                         if message.source != Some(controller) { continue; }
@@ -308,17 +374,48 @@ fn hex_decode(value: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+fn parse_bootstrap(bootstrap: &str) -> Result<(libp2p::Multiaddr, libp2p::PeerId), String> {
+    let address: libp2p::Multiaddr = bootstrap.parse().map_err(|_| "invalid controller bootstrap address")?;
+    let peer = address.iter().find_map(|protocol| match protocol {
+        libp2p::multiaddr::Protocol::P2p(peer) => Some(peer),
+        _ => None,
+    }).ok_or("bootstrap address must include controller peer id")?;
+    Ok((address, peer))
+}
+
 fn bootstrap_peer_id(bootstrap: &str) -> Result<libp2p::PeerId, String> {
-    let address: libp2p::Multiaddr = bootstrap
-        .parse()
-        .map_err(|_| "invalid controller bootstrap address".to_string())?;
-    address
-        .iter()
-        .find_map(|protocol| match protocol {
-            libp2p::multiaddr::Protocol::P2p(peer) => Some(peer),
-            _ => None,
-        })
-        .ok_or_else(|| "bootstrap address must include controller peer id".to_string())
+    parse_bootstrap(bootstrap).map(|(_, peer)| peer)
+}
+
+fn validate_bootstrap_count(bootstraps: &[String]) -> Result<(), String> {
+    if bootstraps.is_empty() || bootstraps.len() > usize::from(MAX_BOOTSTRAPS.get()) {
+        return Err("expected 1..16 private control bootstraps".into());
+    }
+    Ok(())
+}
+
+fn private_bootstraps(
+    config: Option<&crate::config::ServerConfig>,
+    controller: libp2p::PeerId,
+    need_addresses: bool,
+) -> Result<Vec<libp2p::Multiaddr>, String> {
+    let config = config.ok_or("control configuration unavailable")?;
+    let bootstraps = &config.control_bootstrap_addresses;
+    validate_bootstrap_count(bootstraps)?;
+    if !config.control_peer_authorized(controller) {
+        return Err("private bootstrap does not match pinned controller".into());
+    }
+    let mut addresses = Vec::new();
+    for bootstrap in bootstraps {
+        let (address, peer) = parse_bootstrap(bootstrap)?;
+        if peer != controller {
+            return Err("private bootstrap does not match pinned controller".into());
+        }
+        if need_addresses {
+            addresses.push(address);
+        }
+    }
+    Ok(addresses)
 }
 
 async fn request_to_bootstraps(
@@ -326,13 +423,11 @@ async fn request_to_bootstraps(
     bootstraps: &[String],
     request: ControlRequest,
 ) -> Result<ControlResponse, String> {
-    if bootstraps.is_empty() || bootstraps.len() > 16 {
-        return Err("expected 1..16 private control bootstraps".into());
-    }
+    validate_bootstrap_count(bootstraps)?;
     let mut addresses = Vec::with_capacity(bootstraps.len());
     let mut controller = None;
     for bootstrap in bootstraps {
-        let peer = bootstrap_peer_id(bootstrap)?;
+        let (address, peer) = parse_bootstrap(bootstrap)?;
         if config.controller_signing_key.is_some() && !config.control_peer_authorized(peer) {
             return Err("private bootstrap does not match pinned controller".into());
         }
@@ -340,23 +435,16 @@ async fn request_to_bootstraps(
             return Err("all controller bootstrap addresses must use the same peer id".into());
         }
         controller = Some(peer);
-        addresses.push(bootstrap.parse().map_err(|_| "invalid controller bootstrap address")?);
+        addresses.push(address);
     }
     tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        REQUEST_TIMEOUT,
         request_to(config, controller.unwrap(), addresses, request),
     ).await.map_err(|_| "controller request timed out".to_string())?
 }
 
-async fn request_to(
-    config: &mut crate::config::ServerConfig,
-    controller: libp2p::PeerId,
-    addresses: Vec<libp2p::Multiaddr>,
-    request: ControlRequest,
-) -> Result<ControlResponse, String> {
-    let keypair = config
-        .ensure_control_keypair()
-        .map_err(|error| error.to_string())?;
+fn control_swarm(config: &mut crate::config::ServerConfig) -> Result<Swarm<ControlBehaviour>, String> {
+    let keypair = config.ensure_control_keypair().map_err(|error| error.to_string())?;
     let private_network_key: PreSharedKey = config
         .control_private_network_key
         .as_deref()
@@ -369,79 +457,58 @@ async fn request_to(
         .upgrade(Version::V1)
         .authenticate(noise::Config::new(&keypair).map_err(|error| error.to_string())?)
         .multiplex(yamux::Config::default())
+        .timeout(REQUEST_TIMEOUT)
         .boxed();
-    let mut swarm = Swarm::new(
+    Ok(Swarm::new(
         transport,
         ControlBehaviour {
             request_response: json::Behaviour::new(
-                [(
-                    StreamProtocol::new(CONTROL_PROTOCOL),
-                    request_response::ProtocolSupport::Full,
-                )],
+                [(StreamProtocol::new(CONTROL_PROTOCOL), request_response::ProtocolSupport::Full)],
                 request_response::Config::default(),
             ),
             gossipsub: gossipsub(&keypair)?,
         },
         keypair.public().to_peer_id(),
-        SwarmConfig::with_tokio_executor(),
-    );
-    swarm.dial(libp2p::swarm::dial_opts::DialOpts::peer_id(controller)
-        .override_dial_concurrency_factor(std::num::NonZeroU8::new(16).unwrap())
-        .addresses(addresses)
-        .build()).map_err(|error| error.to_string())?;
+        SwarmConfig::with_tokio_executor().with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT),
+    ))
+}
+
+async fn request_to(
+    config: &mut crate::config::ServerConfig,
+    controller: libp2p::PeerId,
+    addresses: Vec<libp2p::Multiaddr>,
+    request: ControlRequest,
+) -> Result<ControlResponse, String> {
+    let mut swarm = control_swarm(config)?;
+    let dial = dial_controller(&mut swarm, controller, addresses)?;
+    let mut request = Some(request);
     let mut pending = None;
     loop {
         match swarm.select_next_some().await {
-            libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, .. }
-                if peer_id == controller && pending.is_none() =>
+            SwarmEvent::ConnectionEstablished { peer_id, connection_id, .. }
+                if peer_id == controller && connection_id == dial =>
             {
-                pending = Some(
-                    swarm
-                        .behaviour_mut()
-                        .request_response
-                        .send_request(&controller, request.clone()),
-                );
+                if let Some(request) = request.take() {
+                    pending = Some(swarm.behaviour_mut().request_response.send_request(&controller, request));
+                }
             }
-            libp2p::swarm::SwarmEvent::Behaviour(ControlBehaviourEvent::RequestResponse(
+            SwarmEvent::Behaviour(ControlBehaviourEvent::RequestResponse(
                 request_response::Event::Message {
                     peer,
-                    message:
-                        request_response::Message::Response {
-                            request_id,
-                            response,
-                        },
+                    message: request_response::Message::Response { request_id, response },
                     ..
                 },
             )) if peer == controller && pending == Some(request_id) => return Ok(response),
-            libp2p::swarm::SwarmEvent::Behaviour(ControlBehaviourEvent::RequestResponse(
-                request_response::Event::OutboundFailure {
-                    peer,
-                    request_id,
-                    error,
-                    ..
-                },
-            )) if peer == controller && pending == Some(request_id) => {
-                return Err(match error {
-                    request_response::OutboundFailure::Timeout
-                    | request_response::OutboundFailure::ConnectionClosed => {
-                        format!("retryable: {error}")
-                    }
-                    _ => error.to_string(),
-                });
-            }
-            libp2p::swarm::SwarmEvent::OutgoingConnectionError {
-                peer_id: Some(peer),
-                error,
-                ..
-            } if peer == controller => {
+            SwarmEvent::Behaviour(ControlBehaviourEvent::RequestResponse(
+                request_response::Event::OutboundFailure { peer, request_id, error, .. },
+            )) if peer == controller && pending == Some(request_id) => return Err(outbound_error(error)),
+            SwarmEvent::OutgoingConnectionError { connection_id, error, .. } if connection_id == dial => {
                 return Err(format!("controller connection failed: {error}"));
             }
             _ => {}
         }
     }
 }
-
-
 
 #[cfg(test)]
 #[path = "control_test.rs"]

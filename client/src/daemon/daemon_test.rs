@@ -280,6 +280,14 @@ async fn ipc_modify_config_updates_and_persists_hostnames() {
             .to_string(),
         "::1"
     );
+    tunnel.local_answered = WireguardAnswered::RejectedNoIpStack;
+    assert!(!should_answer_wireguard(&tunnel, false));
+    assert!(should_answer_wireguard(&tunnel, true));
+    assert_eq!(daemon.local_endpoint(&tunnel).await.unwrap().ip(), std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+    tunnel.local_answered = WireguardAnswered::Answered;
+    assert!(should_answer_wireguard(&tunnel, true));
+    tunnel.refresh_mode = cat4igp_shared::control::RefreshMode::DualLink;
+    assert!(!should_answer_wireguard(&tunnel, true));
     assert!(matches!(
         request(daemon.clone(), modify(Some("next.example"), None), &secret).await,
         DaemonResponse::Ok(_)

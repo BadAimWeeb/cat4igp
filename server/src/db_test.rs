@@ -682,7 +682,7 @@ fn l2tpv2_wireguard_validation_and_underlay_cascade() {
     }
     assert!(crate::admin::apply(&mut conn, &command("create", create("10.9.0.1", "10.9.0.2", 1701, 65000, Some(wg)))).unwrap().is_ok());
     let answer = AnswerCommand { node_id: 1, request_id: "outer-conflict".into(), answer: cat4igp_shared::control::TunnelAnswer { tunnel_id: wg, endpoint: Some("10.9.0.2:51820".into()), decline_type: None, refresh: None }, applied_at: chrono::Utc::now().naive_utc() };
-    assert_eq!(apply_answer(&mut conn, &answer).unwrap(), "invalid tunnel endpoint");
+    assert_eq!(apply_answer(&mut conn, &answer).unwrap(), AnswerOutcome::Rejected("invalid tunnel endpoint".into()));
     assert!(crate::admin::apply(&mut conn, &command("reuse", create("10.9.0.1", "10.9.0.3", 1703, 1400, Some(wg)))).unwrap().is_err());
     let v3 = Action::CreateL2tpTunnel { node_id_peer1: 1, node_id_peer2: 2, endpoint_peer1: "10.9.0.2".into(), endpoint_peer2: "10.9.0.3".into(), udp_port_peer1: 1703, udp_port_peer2: 1704, session_id_peer1: 11, session_id_peer2: 22, cookie_peer1: "0123456789abcdef".into(), cookie_peer2: "fedcba9876543210".into(), security_mode: "wireguard".into(), wireguard_tunnel_id: Some(wg), mtu: 1400 };
     assert!(crate::admin::apply(&mut conn, &command("v3-reuse", v3)).unwrap().is_err());
@@ -691,13 +691,13 @@ fn l2tpv2_wireguard_validation_and_underlay_cascade() {
     let mut v3_answer = answer.clone();
     v3_answer.request_id = "v3-outer-conflict".into();
     v3_answer.answer.endpoint = Some("10.10.0.2:51820".into());
-    assert_eq!(apply_answer(&mut conn, &v3_answer).unwrap(), "invalid tunnel endpoint");
+    assert_eq!(apply_answer(&mut conn, &v3_answer).unwrap(), AnswerOutcome::Rejected("invalid tunnel endpoint".into()));
     for node in [1, 2] { set_feature_support(&mut conn, node, cat4igp_shared::control::FeatureSupport { wireguard: true, refresh_dual_link: true, ..Default::default() }).unwrap(); }
     crate::refresh::set_mode(&mut conn, wg, cat4igp_shared::control::RefreshMode::DualLink).unwrap().unwrap();
     v3_answer.request_id = "v3-refresh-conflict".into();
     v3_answer.answer.endpoint = None;
     v3_answer.answer.refresh = Some(cat4igp_shared::control::RefreshAnswer { generation: 1, stage: cat4igp_shared::control::RefreshStage::Offer, offer: Some(cat4igp_shared::control::RefreshOffer { endpoint: "10.10.0.2:51820".into(), public_key: "invalid".into() }) });
-    assert_eq!(apply_answer(&mut conn, &v3_answer).unwrap(), "invalid tunnel endpoint");
+    assert_eq!(apply_answer(&mut conn, &v3_answer).unwrap(), AnswerOutcome::Rejected("invalid tunnel endpoint".into()));
     let a = topology_snapshot(&mut conn, 1, 0).unwrap().l2tp_v2_tunnels.remove(0);
     let b = topology_snapshot(&mut conn, 2, 0).unwrap().l2tp_v2_tunnels.remove(0);
     assert_eq!(a.wireguard_tunnel_id, Some(wg));
@@ -1835,13 +1835,18 @@ fn deterministic_answer_retry_and_atomic_rollback() {
         conn.batch_execute("INSERT INTO nodes (id, name, auth_key) VALUES (1, 'a', 'a'), (2, 'b', 'b');
             INSERT INTO node_control_identities (node_id, peer_id, signing_key, encryption_key) VALUES (1, 'a', 'a', 'a'), (2, 'b', 'b', 'b');
             INSERT INTO wireguard_tunnels (id, node_id_peer1, node_id_peer2, endpoint_ipv6) VALUES (1, 1, 2, 0);").unwrap();
+        for node in [1, 2] {
+            set_feature_support(&mut conn, node, cat4igp_shared::control::FeatureSupport {
+                wireguard: true, ..Default::default()
+            }).unwrap();
+        }
         conn
     };
     let mut first = setup();
     let mut second = setup();
     for conn in [&mut first, &mut second] {
-        assert_eq!(apply_answer(conn, &command).unwrap(), "accepted");
-        assert_eq!(apply_answer(conn, &command).unwrap(), "accepted");
+        assert_eq!(apply_answer(conn, &command).unwrap(), AnswerOutcome::Accepted(Some((1, 2))));
+        assert_eq!(apply_answer(conn, &command).unwrap(), AnswerOutcome::Accepted(None));
         assert_eq!(
             control_identity_for_node(conn, 1)
                 .unwrap()
@@ -1869,7 +1874,7 @@ fn deterministic_answer_retry_and_atomic_rollback() {
     conflict.answer.endpoint = Some("192.0.2.2:1234".into());
     assert_eq!(
         apply_answer(&mut first, &conflict).unwrap(),
-        "request ID reused with different answer"
+        AnswerOutcome::Rejected("request ID reused with different answer".into())
     );
     conflict.request_id = "retry-2".into();
     first.batch_execute("CREATE TRIGGER fail_result BEFORE INSERT ON application_kv WHEN substr(NEW.key,1,22)='control_answer_result/' BEGIN SELECT RAISE(ABORT, 'disk failure'); END;").unwrap();
@@ -1882,12 +1887,80 @@ fn deterministic_answer_retry_and_atomic_rollback() {
         1
     );
     first.batch_execute("DROP TRIGGER fail_result").unwrap();
-    assert_eq!(apply_answer(&mut first, &conflict).unwrap(), "accepted");
+    assert_eq!(apply_answer(&mut first, &conflict).unwrap(), AnswerOutcome::Accepted(Some((1, 2))));
     conflict.node_id = 3;
     assert_eq!(
         apply_answer(&mut first, &conflict).unwrap(),
-        "unknown tunnel or unauthorized peer"
+        AnswerOutcome::Rejected("unknown tunnel or unauthorized peer".into())
     );
+}
+
+#[test]
+fn fresh_id_answer_deduplication_preserves_state_transitions_and_refresh_guard() {
+    use cat4igp_shared::control::{FeatureSupport, RefreshAnswer, RefreshMode, RefreshOffer, RefreshStage, TunnelAnswer};
+
+    let mut conn = SqliteConnection::establish(":memory:").unwrap();
+    migrate(&mut conn, true).unwrap();
+    conn.batch_execute("INSERT INTO nodes (id, name, auth_key) VALUES (1, 'a', 'a'), (2, 'b', 'b');
+        INSERT INTO node_control_identities (node_id, peer_id, signing_key, encryption_key) VALUES (1, 'a', 'a', 'a'), (2, 'b', 'b', 'b');
+        INSERT INTO application_kv VALUES ('wireguard_key/1', json_object('public_key','old1')), ('wireguard_key/2', json_object('public_key','old2'));
+        INSERT INTO wireguard_tunnels (id, node_id_peer1, node_id_peer2, endpoint_ipv6, endpoint_peer1, peer1_answered)
+            VALUES (1, 1, 2, 0, '192.0.2.1:1234', 1);").unwrap();
+    for node in [1, 2] {
+        set_feature_support(&mut conn, node, FeatureSupport {
+            wireguard: true, refresh_dual_link: true, ..Default::default()
+        }).unwrap();
+    }
+    let at = chrono::DateTime::from_timestamp(1_790_812_800, 0).unwrap().naive_utc();
+    let answer = |step, endpoint: Option<&str>, decline_type| AnswerCommand {
+        node_id: 2,
+        request_id: format!("answer-{step}"),
+        applied_at: at + chrono::Duration::seconds(step),
+        answer: TunnelAnswer { tunnel_id: 1, endpoint: endpoint.map(str::to_owned), decline_type, refresh: None },
+    };
+    let changed = AnswerOutcome::Accepted(Some((1, 2)));
+    let unchanged = AnswerOutcome::Accepted(None);
+    let decline = answer(1, None, Some(3));
+    let duplicate_decline = answer(2, None, Some(3));
+    let current = answer(3, Some("192.0.2.2:1234"), None);
+    let moved = answer(4, Some("192.0.2.2:4321"), None);
+    for (command, outcome, revision, updated, status) in [
+        (&decline, &changed, 1, decline.applied_at, 3),
+        (&duplicate_decline, &unchanged, 1, decline.applied_at, 3),
+        (&current, &changed, 2, current.applied_at, 1),
+        (&moved, &changed, 3, moved.applied_at, 1),
+        (&duplicate_decline, &unchanged, 3, moved.applied_at, 1),
+    ] {
+        assert_eq!(&apply_answer(&mut conn, command).unwrap(), outcome);
+        let tunnel = &get_wireguard_answers(&mut conn, 2).unwrap()[0];
+        assert_eq!((tunnel.peer2_answered, tunnel.updated_at), (status, updated));
+        for node in [1, 2] {
+            assert_eq!(control_identity_for_node(&mut conn, node).unwrap().topology_revision, revision);
+        }
+    }
+    crate::refresh::set_mode(&mut conn, 1, RefreshMode::DualLink).unwrap().unwrap();
+    let mut offer = answer(5, None, None);
+    offer.answer.refresh = Some(RefreshAnswer {
+        generation: 1,
+        stage: RefreshStage::Offer,
+        offer: Some(RefreshOffer {
+            endpoint: "192.0.2.2:1111".into(),
+            public_key: "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        }),
+    });
+    assert_eq!(apply_answer(&mut conn, &offer).unwrap(), changed);
+    assert_eq!(apply_answer(&mut conn, &moved).unwrap(), unchanged);
+    let pending = answer(6, Some("192.0.2.2:4321"), None);
+    assert_eq!(apply_answer(&mut conn, &pending).unwrap(), AnswerOutcome::Rejected("refresh in progress".into()));
+    offer.request_id = "abort".into();
+    offer.applied_at = at + chrono::Duration::seconds(7);
+    offer.answer.refresh = Some(RefreshAnswer { generation: 1, stage: RefreshStage::Abort, offer: None });
+    assert_eq!(apply_answer(&mut conn, &offer).unwrap(), changed);
+    assert_eq!(apply_answer(&mut conn, &pending).unwrap(), AnswerOutcome::Rejected("refresh in progress".into()));
+    let final_decline = answer(8, None, Some(2));
+    assert_eq!(apply_answer(&mut conn, &final_decline).unwrap(), changed);
+    let tunnel = &get_wireguard_answers(&mut conn, 2).unwrap()[0];
+    assert_eq!((tunnel.peer2_answered, tunnel.endpoint_peer2.as_deref()), (2, None));
 }
 
 #[test]

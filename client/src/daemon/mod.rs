@@ -568,7 +568,10 @@ impl Daemon {
             })
         })();
         match result {
-            Ok(()) => DaemonResponse::Ok(Some("Configuration updated".into())),
+            Ok(()) => {
+                self.control_wake.notify_one();
+                DaemonResponse::Ok(Some("Configuration updated".into()))
+            }
             Err(error) => DaemonResponse::Error(format!("Failed to update configuration: {error}")),
         }
     }
@@ -991,7 +994,7 @@ impl Daemon {
         self.cache_topology(&mut config, &snapshot).await?;
         self.restore_refresh_active(&snapshot).await?;
         self.observe_tunnel_snapshot(&snapshot);
-        if let Err(error) = self.answer_pending_tunnels(&mut config, &snapshot).await {
+        if let Err(error) = self.answer_pending_tunnels(&mut config, &snapshot, false).await {
             eprintln!("[daemon] topology answer failed: {error}");
         }
         self.cache_topology(&mut config, &snapshot).await?;
@@ -1103,7 +1106,7 @@ impl Daemon {
                 self.restore_refresh_active(&snapshot).await?;
                 self.observe_tunnel_snapshot(&snapshot);
                 *self.last_controller_snapshot.lock().unwrap() = Some(std::time::Instant::now());
-                if let Err(error) = self.answer_pending_tunnels(&mut config, &snapshot).await {
+                if let Err(error) = self.answer_pending_tunnels(&mut config, &snapshot, true).await {
                     eprintln!("[daemon] topology answer failed: {error}");
                 }
                 self.cache_topology(&mut config, &snapshot).await?;
@@ -1136,44 +1139,44 @@ impl Daemon {
         &self,
         config: &mut ServerConfig,
         snapshot: &TopologySnapshot,
+        retry_existing: bool,
     ) -> Result<(), String> {
-        for tunnel in snapshot.tunnels.iter().filter(|tunnel| {
-            matches!(
-                tunnel.local_answered,
-                WireguardAnswered::Unanswered | WireguardAnswered::Answered
-            )
-        }) {
-            if tunnel.refresh_mode == cat4igp_shared::control::RefreshMode::DualLink && matches!(tunnel.local_answered, WireguardAnswered::Answered) { continue; }
-            let required = cat4igp_shared::control::FeatureSupport { wireguard: true, fec: tunnel.fec, faketcp: tunnel.faketcp, refresh_proxy: tunnel.refresh_mode == cat4igp_shared::control::RefreshMode::Proxy, refresh_dual_link: tunnel.refresh_mode == cat4igp_shared::control::RefreshMode::DualLink, ..Default::default() };
-            if !self.feature_support().supports(required) || !self.server_features.read().unwrap().is_some_and(|features| features.supports(required)) {
-                self.observe_tunnel_answer(tunnel.tunnel_id, ProgressReason::UnsupportedFeatures);
-                eprintln!("[daemon] tunnel {} requires unsupported or unknown features", tunnel.tunnel_id);
-                continue;
+        use WireguardAnswered::*;
+        let local_features = self.feature_support();
+        let server_features = *self.server_features.read().unwrap();
+        let (ipv4, ipv6) = self.hostnames.lock().await.clone();
+        let configured = [ipv4, ipv6];
+        let resolved = [tokio::sync::OnceCell::new(), tokio::sync::OnceCell::new()];
+        let detectors = [tokio::sync::OnceCell::new(), tokio::sync::OnceCell::new()];
+        if !snapshot.tunnels.iter().any(|tunnel| should_answer_wireguard(tunnel, retry_existing)) { return Ok(()); }
+        let node_id = config.control_node_id.ok_or("control node id is not enrolled")?;
+        let signing_key = config.ensure_control_keypair().map_err(|error| error.to_string())?;
+        let controller_key = config.controller_encryption_key.as_deref().ok_or("controller encryption key is not enrolled")?;
+        let plane = self.control_plane.lock().unwrap().clone().ok_or("control plane is not enrolled")?;
+        let mut remaining = snapshot.tunnels.iter();
+        let mut prepared = futures_util::stream::FuturesUnordered::new();
+        loop {
+            while prepared.len() < 8 {
+                let Some(tunnel) = remaining.next() else { break; };
+                if !should_answer_wireguard(tunnel, retry_existing) { continue; }
+                let required = cat4igp_shared::control::FeatureSupport { wireguard: true, fec: tunnel.fec, faketcp: tunnel.faketcp, refresh_proxy: tunnel.refresh_mode == cat4igp_shared::control::RefreshMode::Proxy, refresh_dual_link: tunnel.refresh_mode == cat4igp_shared::control::RefreshMode::DualLink, ..Default::default() };
+                if !local_features.supports(required) || !server_features.is_some_and(|features| features.supports(required)) {
+                    self.observe_tunnel_answer(tunnel.tunnel_id, ProgressReason::UnsupportedFeatures);
+                    continue;
+                }
+                let family = usize::from(tunnel.endpoint_ipv6);
+                let endpoint = self.prepare_wireguard_endpoint(tunnel, configured[family].as_deref(), &resolved[family], &detectors[family]);
+                prepared.push(async move { (tunnel, endpoint.await) });
             }
-            let node_id = config
-                .control_node_id
-                .ok_or_else(|| "control node id is not enrolled".to_string())?;
-            let signing_key = config
-                .ensure_control_keypair()
-                .map_err(|error| error.to_string())?;
-            let controller_key = config
-                .controller_encryption_key
-                .as_deref()
-                .ok_or_else(|| "controller encryption key is not enrolled".to_string())?;
+            let Some((tunnel, endpoint)) = prepared.next().await else { break; };
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| "system clock is before Unix epoch".to_string())?
                 .as_millis()
                 .try_into()
                 .map_err(|_| "system clock is out of range".to_string())?;
-            let (endpoint, decline_type) = if tunnel.faketcp && !cfg!(target_os = "linux") {
-                if matches!(tunnel.local_answered, WireguardAnswered::Unanswered) {
-                    (None, Some(4))
-                } else {
-                    continue;
-                }
-            } else {
-                match self.local_endpoint(tunnel).await {
+            let (endpoint, decline_type) = {
+                match endpoint {
                     Ok(endpoint) => {
                         let endpoint = endpoint.to_string();
                         if matches!(tunnel.local_answered, WireguardAnswered::Answered)
@@ -1195,12 +1198,11 @@ impl Daemon {
                         if self.memory.wireguard_is_active(tunnel.tunnel_id).await {
                             // Retain the existing answer and port even if the snapshot says unanswered.
                             continue;
-                        } else if matches!(tunnel.local_answered, WireguardAnswered::Unanswered) {
-                            self.memory.release_tunnel_port(tunnel.tunnel_id).await;
-                            (None, Some(3))
-                        } else {
-                            continue;
                         }
+                        if !matches!(tunnel.local_answered, Answered) {
+                            self.memory.release_tunnel_port(tunnel.tunnel_id).await;
+                        }
+                        if matches!(tunnel.local_answered, Unanswered) { (None, Some(3)) } else { continue; }
                     }
                 }
             };
@@ -1210,12 +1212,7 @@ impl Daemon {
                 decline_type,
                 refresh: None,
             };
-            let plane = self
-                .control_plane
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(|| "control plane is not enrolled".to_string())?;
+            // Keep submissions serialized so one client does not flood the controller queue.
             let response = plane
                 .request(ControlRequest::TunnelAnswerEnvelope(
                     cat4igp_shared::control::seal_tunnel_answer(
@@ -1285,13 +1282,25 @@ impl Daemon {
         if ipv6 { &hostnames.1 } else { &hostnames.0 }.clone()
     }
 
-    async fn local_endpoint(
+    #[cfg(test)]
+    async fn local_endpoint(&self, tunnel: &cat4igp_shared::control::WireguardTunnelInfo) -> Result<SocketAddr, String> {
+        self.prepare_wireguard_endpoint(tunnel, self.public_hostname(tunnel.endpoint_ipv6).await.as_deref(),
+            &tokio::sync::OnceCell::new(), &tokio::sync::OnceCell::new()).await
+    }
+
+    async fn prepare_wireguard_endpoint(
         &self,
         tunnel: &cat4igp_shared::control::WireguardTunnelInfo,
+        hostname: Option<&str>,
+        resolved: &tokio::sync::OnceCell<Result<std::net::IpAddr, String>>,
+        detector: &tokio::sync::OnceCell<Result<crate::network::PublicIpDetector, String>>,
     ) -> Result<SocketAddr, String> {
-        let port = self.memory.reserve_tunnel_port(tunnel.tunnel_id).await?;
-        if let Some(hostname) = self.public_hostname(tunnel.endpoint_ipv6).await {
-            return openvpn_reachability::resolve_configured(&hostname, port, tunnel.endpoint_ipv6).await;
+        if let Some(hostname) = hostname {
+            let ip = resolved.get_or_init(|| async {
+                openvpn_reachability::resolve_configured(hostname, 1, tunnel.endpoint_ipv6).await.map(|address| address.ip())
+            }).await.as_ref().copied().map_err(Clone::clone)?;
+            let port = self.memory.reserve_tunnel_port(tunnel.tunnel_id).await?;
+            return Ok(SocketAddr::new(ip, port));
         }
         if tunnel.faketcp {
             return Err("FakeTCP requires a configured public hostname and TCP port forwarding; UDP STUN cannot discover its endpoint".into());
@@ -1300,8 +1309,12 @@ impl Daemon {
         if active && !tunnel.fec && tunnel.refresh_mode != cat4igp_shared::control::RefreshMode::Proxy {
             return Err("cannot refresh an active kernel WireGuard mapping: its UDP socket is inaccessible; retain the existing endpoint or configure a public hostname and port forwarding".into());
         }
-        let mut detector = crate::network::PublicIpDetector::new();
-        detector.init().await?;
+        let detector = detector.get_or_init(|| async {
+            let mut detector = crate::network::PublicIpDetector::new();
+            tokio::time::timeout(Duration::from_secs(15), detector.init_mapping(tunnel.endpoint_ipv6)).await
+                .map_err(|_| "STUN server discovery timed out".to_string())??;
+            Ok(detector)
+        }).await.as_ref().map_err(Clone::clone)?;
         if active {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
             let mut last_error = "no STUN server available for the requested address family".to_string();
@@ -1314,10 +1327,21 @@ impl Daemon {
             }
             return Err(format!("active FEC mapping refresh failed: {last_error}"));
         }
+        let port = self.memory.reserve_tunnel_port(tunnel.tunnel_id).await?;
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            self.memory.inactive_wireguard_mapped_addr(tunnel.tunnel_id, &detector, port, tunnel.endpoint_ipv6),
+            self.memory.inactive_wireguard_mapped_addr(tunnel.tunnel_id, detector, port, tunnel.endpoint_ipv6),
         ).await.map_err(|_| "STUN mapping discovery timed out".to_string())?
+    }
+}
+
+fn should_answer_wireguard(tunnel: &cat4igp_shared::control::WireguardTunnelInfo, retry_existing: bool) -> bool {
+    use WireguardAnswered::*;
+    tunnel.refresh.pending.is_none() && match tunnel.local_answered {
+        Unanswered => true,
+        RejectedGeneric | RejectedNoIpStack | RejectedFakeTCPNotSupported => retry_existing,
+        Answered => retry_existing && tunnel.refresh_mode != cat4igp_shared::control::RefreshMode::DualLink,
+        Unknown => false,
     }
 }
 

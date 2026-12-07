@@ -4,7 +4,7 @@ use crate::{
 };
 use diesel::prelude::*;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
-use std::env;
+use std::{env, time::{Duration, Instant}};
 use uuid::Uuid;
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
@@ -507,8 +507,9 @@ pub(crate) fn create_manual_wireguard_at(conn: &mut SqliteConnection, peer1_id: 
     };
     let id = match existing {
         Some(id) => id,
-        None => create_wireguard_tunnel_at(conn, peer1_id, peer2_id, mtu_val, endpoint_should_be_ipv6, at)?,
+        None => insert_wireguard_tunnel(conn, peer1_id, peer2_id, mtu_val, endpoint_should_be_ipv6, at)?,
     };
+    crate::wireguard_ipv4::ensure(conn, id)?;
     attach_wireguard_intent(conn, id, "manual", 0)?;
     Ok(())
 }
@@ -536,15 +537,99 @@ fn attach_wireguard_intent(conn: &mut SqliteConnection, id: i32, kind: &str, mes
     Ok(())
 }
 
+// Timings exclude the separately measured IPv4 pool load and allocations.
+#[derive(Debug, Default)]
+pub(crate) struct WireguardMoveProfile {
+    pub(crate) scanned: usize,
+    pub(crate) lookups: usize,
+    pub(crate) created: usize,
+    pub(crate) reused: usize,
+    pub(crate) moved: usize,
+    pub(crate) address_pool_loads: usize,
+    pub(crate) address_allocations: usize,
+    pub(crate) scan_time: Duration,
+    pub(crate) lookup_time: Duration,
+    pub(crate) create_time: Duration,
+    pub(crate) reuse_time: Duration,
+    pub(crate) move_time: Duration,
+    pub(crate) address_pool_load_time: Duration,
+    pub(crate) address_allocate_time: Duration,
+}
+
+#[derive(Default)]
+struct WireguardMove {
+    // The writer transaction owns all link changes until the move and any family additions are done.
+    pool: Option<crate::wireguard_ipv4::LinkPool>,
+    profile: WireguardMoveProfile,
+}
+
+impl WireguardMove {
+    fn lookup(&mut self, conn: &mut SqliteConnection, mesh: &crate::models::MeshGroup, (a, b): (i32, i32), ipv6: bool) -> QueryResult<Option<i32>> {
+        let start = Instant::now();
+        let id = shareable_wireguard(conn, a, b, mesh.auto_wireguard_mtu, ipv6, mesh.auto_wireguard_faketcp)?;
+        self.profile.lookup_time += start.elapsed();
+        self.profile.lookups += 1;
+        Ok(id)
+    }
+
+    fn replacement(&mut self, conn: &mut SqliteConnection, mesh: &crate::models::MeshGroup,
+        (a, b): (i32, i32), ipv6: bool, at: chrono::NaiveDateTime, existing: Option<i32>) -> QueryResult<i32> {
+        let start = Instant::now();
+        let id = match existing {
+            Some(id) => id,
+            None => insert_wireguard_tunnel(conn, a, b, mesh.auto_wireguard_mtu, ipv6, at)?,
+        };
+        let needs_pair = crate::wireguard_ipv4::load(conn, id)?.is_none();
+        if existing.is_some() {
+            self.profile.reused += 1;
+            self.profile.reuse_time += start.elapsed();
+        } else {
+            self.profile.created += 1;
+            self.profile.create_time += start.elapsed();
+        }
+        if needs_pair {
+            let pool = match &mut self.pool {
+                Some(pool) => pool,
+                slot => {
+                    let start = Instant::now();
+                    let pool = slot.insert(crate::wireguard_ipv4::LinkPool::load(conn)?);
+                    self.profile.address_pool_loads += 1;
+                    self.profile.address_pool_load_time += start.elapsed();
+                    pool
+                }
+            };
+            let start = Instant::now();
+            pool.allocate_wireguard(conn, id)?;
+            self.profile.address_allocations += 1;
+            self.profile.address_allocate_time += start.elapsed();
+        }
+        Ok(id)
+    }
+}
+
 pub(crate) fn move_mesh_wireguard(
     conn: &mut SqliteConnection,
     mesh: &crate::models::MeshGroup,
     new_sharing: Option<bool>,
     at: chrono::NaiveDateTime,
+) -> QueryResult<WireguardMoveProfile> {
+    let mut movement = WireguardMove::default();
+    move_wireguard_intents(conn, mesh, new_sharing, at, &mut movement)?;
+    Ok(movement.profile)
+}
+
+fn move_wireguard_intents(
+    conn: &mut SqliteConnection,
+    mesh: &crate::models::MeshGroup,
+    new_sharing: Option<bool>,
+    at: chrono::NaiveDateTime,
+    movement: &mut WireguardMove,
 ) -> QueryResult<()> {
-    use crate::schema::{wireguard_tunnels as wg, tunnel_intents as ti};
+    use crate::schema::{application_kv as kv, wireguard_tunnels as wg, tunnel_intents as ti};
+    let start = Instant::now();
     let was_sharing = mesh_tunnel_sharing(conn, mesh.id)?;
     if new_sharing == Some(was_sharing) {
+        movement.profile.scan_time += start.elapsed();
         return Ok(());
     }
     let share = new_sharing.unwrap_or(was_sharing);
@@ -556,19 +641,28 @@ pub(crate) fn move_mesh_wireguard(
     if new_sharing.is_none() {
         links = links.filter(wg::mtu.ne(mtu));
     }
-    for (old, a, b, ipv6, old_mtu) in links.load::<(i32, i32, i32, bool, i32)>(conn)? {
+    let links = links.load::<(i32, i32, i32, bool, i32)>(conn)?;
+    movement.profile.scan_time += start.elapsed();
+    movement.profile.scanned += links.len();
+    for (old, a, b, ipv6, old_mtu) in links {
         // Keep the dedicated marker until after selection so an old link cannot hide a shareable match.
         let existing = if share {
-            shareable_wireguard(conn, a, b, mtu, ipv6, mesh.auto_wireguard_faketcp)?
+            movement.lookup(conn, mesh, (a, b), ipv6)?
         } else { None };
-        let replacement = match existing {
-            Some(id) => id,
-            None if share && old_mtu == mtu && (!mesh.auto_wireguard_faketcp ||
-                crate::refresh::load(conn, old)?.mode != cat4igp_shared::control::RefreshMode::Proxy) => continue,
-            None => create_wireguard_tunnel_at(conn, a, b, mtu, ipv6, at)?,
-        };
+        if existing.is_none() && share && old_mtu == mtu {
+            let start = Instant::now();
+            let compatible = !mesh.auto_wireguard_faketcp ||
+                crate::refresh::load(conn, old)?.mode != cat4igp_shared::control::RefreshMode::Proxy;
+            movement.profile.lookup_time += start.elapsed();
+            if compatible { continue; }
+        }
+        let replacement = movement.replacement(conn, mesh, (a, b), ipv6, at, existing)?;
+        let start = Instant::now();
         attach_wireguard_intent(conn, replacement, "mesh", mesh.id)?;
-        diesel::delete(ti::table.filter(ti::tunnel_id.eq(old)).filter(ti::kind.eq("mesh")).filter(ti::mesh_id.eq(mesh.id))).execute(conn)?;
+        // A move knows the exact canonical key and need not scan the JSON intent view.
+        diesel::delete(kv::table.find(format!("tunnel_intent/{old}/mesh/{}", mesh.id))).execute(conn)?;
+        movement.profile.moved += 1;
+        movement.profile.move_time += start.elapsed();
     }
     if let Some(share) = new_sharing {
         set_mesh_tunnel_sharing(conn, mesh.id, share)?;
@@ -583,7 +677,7 @@ pub(crate) fn change_mesh_wireguard_families(
     previous: &[bool],
     sharing: Option<bool>,
     at: chrono::NaiveDateTime,
-) -> QueryResult<()> {
+) -> QueryResult<WireguardMoveProfile> {
     use crate::schema::{mesh_group_memberships as mm, tunnel_intents as ti, wireguard_tunnels as wg};
     let families = mesh.endpoint_families();
     for &ipv6 in previous.iter().filter(|family| !families.contains(family)) {
@@ -591,9 +685,9 @@ pub(crate) fn change_mesh_wireguard_families(
             .filter(ti::tunnel_id.eq_any(wg::table.filter(wg::endpoint_ipv6.eq(ipv6)).select(wg::id))))
             .execute(conn)?;
     }
-    move_mesh_wireguard(conn, mesh, sharing, at)?;
-    let added: Vec<_> = families.iter().copied().filter(|family| !previous.contains(family)).collect();
-    if added.is_empty() { return Ok(()); }
+    let mut movement = WireguardMove::default();
+    move_wireguard_intents(conn, mesh, sharing, at, &mut movement)?;
+    if families.iter().all(|family| previous.contains(family)) { return Ok(movement.profile); }
     let members = mm::table.filter(mm::mesh_group_id.eq(mesh.id)).order(mm::node_id)
         .select((mm::node_id, mm::mesh_group)).load::<(i32, Option<String>)>(conn)?;
     let share = mesh_tunnel_sharing(conn, mesh.id)?;
@@ -602,10 +696,14 @@ pub(crate) fn change_mesh_wireguard_families(
             if mesh.topology == "bipartite" && (group_a.is_none() || group_b.is_none() || group_a == group_b) {
                 continue;
             }
-            for &ipv6 in &added { attach_mesh_wireguard(conn, mesh, share, (*a, *b), ipv6, at)?; }
+            for &ipv6 in families.iter().filter(|family| !previous.contains(family)) {
+                let existing = if share { movement.lookup(conn, mesh, (*a, *b), ipv6)? } else { None };
+                let id = movement.replacement(conn, mesh, (*a, *b), ipv6, at, existing)?;
+                attach_wireguard_intent(conn, id, "mesh", mesh.id)?;
+            }
         }
     }
-    Ok(())
+    Ok(movement.profile)
 }
 
 fn attach_mesh_wireguard(conn: &mut SqliteConnection, mesh: &crate::models::MeshGroup, share: bool,
@@ -614,8 +712,9 @@ fn attach_mesh_wireguard(conn: &mut SqliteConnection, mesh: &crate::models::Mesh
     let existing = if share { shareable_wireguard(conn, a, b, mtu, ipv6, mesh.auto_wireguard_faketcp)? } else { None };
     let id = match existing {
         Some(id) => id,
-        None => create_wireguard_tunnel_at(conn, a, b, mtu, ipv6, at)?,
+        None => insert_wireguard_tunnel(conn, a, b, mtu, ipv6, at)?,
     };
+    crate::wireguard_ipv4::ensure(conn, id)?;
     attach_wireguard_intent(conn, id, "mesh", mesh.id)
 }
 
@@ -627,25 +726,26 @@ fn shareable_wireguard(
     ipv6: bool,
     faketcp: bool,
 ) -> QueryResult<Option<i32>> {
-    use crate::schema::{tunnel_intents as ti, wireguard_tunnels as wg};
-    use diesel::{dsl::{exists, not, sql}, sql_types::Bool};
+    use crate::schema::wireguard_tunnels as wg;
+    use diesel::{dsl::sql, sql_types::Bool};
     let mut candidates = wg::table
         .filter(wg::node_id_peer1.eq(a).and(wg::node_id_peer2.eq(b))
             .or(wg::node_id_peer1.eq(b).and(wg::node_id_peer2.eq(a))))
         .filter(wg::endpoint_ipv6.eq(ipv6)).filter(wg::mtu.eq(mtu))
-        .filter(not(exists(ti::table.filter(ti::tunnel_id.eq(wg::id)).filter(ti::kind.eq("mesh"))
-            .filter(sql::<Bool>("EXISTS (SELECT 1 FROM application_kv WHERE key='mesh_dedicated_wireguard/' || tunnel_intents.mesh_id)")))))
+        // The canonical intent keys put this tunnel's mesh intents in one indexed range.
+        .filter(sql::<Bool>("NOT EXISTS (SELECT 1 FROM application_kv AS intent
+            JOIN application_kv AS dedicated ON dedicated.key='mesh_dedicated_wireguard/' || json_extract(intent.value,'$[2]')
+            WHERE intent.key >= 'tunnel_intent/' || wireguard_tunnels.id || '/mesh/'
+              AND intent.key <  'tunnel_intent/' || wireguard_tunnels.id || '/mesh0')"))
         .select(wg::id).order(wg::id).into_boxed();
     if faketcp {
         candidates = candidates.filter(sql::<Bool>("NOT EXISTS (SELECT 1 FROM application_kv \
             WHERE key='wireguard_refresh/' || wireguard_tunnels.id AND json_extract(value, '$.mode')='proxy')"));
     }
-    let id = candidates.first::<i32>(conn).optional()?;
-    if let Some(id) = id { crate::wireguard_ipv4::ensure(conn, id)?; }
-    Ok(id)
+    candidates.first::<i32>(conn).optional()
 }
 
-fn create_wireguard_tunnel_at(
+fn insert_wireguard_tunnel(
     conn: &mut SqliteConnection,
     peer1_id: i32,
     peer2_id: i32,
@@ -673,8 +773,6 @@ fn create_wireguard_tunnel_at(
             wireguard_tunnels::updated_at.eq(applied_at),
         ))
         .execute(conn)?;
-    crate::wireguard_ipv4::ensure(conn, id)?;
-
     Ok(id)
 }
 
@@ -773,12 +871,42 @@ pub(crate) fn save_client_report(conn: &mut SqliteConnection, node: i32, report:
 }
 
 /// Refuse positive answers until both authenticated peers support this tunnel.
-pub(crate) fn validate_answer_features(conn: &mut SqliteConnection, node: i32, tunnel_id: i32) -> Result<(), String> {
-    use cat4igp_shared::control::FeatureSupport;
-    let snapshot = topology_snapshot(conn, node, 0).map_err(|e| e.to_string())?;
-    let tunnel = snapshot.tunnels.iter().find(|t| t.tunnel_id == tunnel_id).ok_or("tunnel not found for node")?;
-    let required = FeatureSupport { wireguard: true, fec: tunnel.fec, faketcp: tunnel.faketcp, refresh_proxy: tunnel.refresh_mode == cat4igp_shared::control::RefreshMode::Proxy, refresh_dual_link: tunnel.refresh_mode == cat4igp_shared::control::RefreshMode::DualLink || tunnel.refresh.active_generation != 0, ..Default::default() };
-    for peer in [node, tunnel.peer_node_id] {
+fn validate_answer_features(
+    conn: &mut SqliteConnection,
+    node: i32,
+    tunnel: &crate::models::WireguardTunnel,
+    refresh: &crate::refresh::State,
+) -> Result<(), String> {
+    use crate::schema::{mesh_groups as mg, tunnel_intents as ti};
+    use cat4igp_shared::control::{FeatureSupport, RefreshMode};
+    use diesel::dsl::{exists, select};
+
+    let owning_meshes = || {
+        ti::table.inner_join(mg::table.on(ti::mesh_id.eq(mg::id)))
+            .filter(ti::kind.eq("mesh"))
+            .filter(ti::tunnel_id.eq(tunnel.id))
+    };
+    let (mesh_fec, mesh_faketcp): (bool, bool) = if tunnel.fec && tunnel.faketcp {
+        (false, false)
+    } else {
+        select((
+            exists(owning_meshes().filter(mg::auto_wireguard_fec.eq(true))),
+            exists(owning_meshes().filter(mg::auto_wireguard_faketcp.eq(true))),
+        ))
+        .get_result(conn)
+        .map_err(|e| e.to_string())?
+    };
+    let required = FeatureSupport {
+        wireguard: true,
+        fec: tunnel.fec || mesh_fec,
+        faketcp: tunnel.faketcp || mesh_faketcp,
+        refresh_proxy: refresh.mode == RefreshMode::Proxy,
+        refresh_dual_link: refresh.mode == RefreshMode::DualLink
+            || crate::refresh::snapshot(refresh, true).active_generation != 0,
+        ..Default::default()
+    };
+    let peer = if node == tunnel.node_id_peer1 { tunnel.node_id_peer2 } else { tunnel.node_id_peer1 };
+    for peer in [node, peer] {
         match feature_support(conn, peer).map_err(|e| e.to_string())? {
             None => return Err(format!("node {peer} feature support unknown")),
             Some(features) if !features.supports(required) => return Err(format!("node {peer} lacks required feature")),
@@ -905,58 +1033,40 @@ pub fn topology_snapshot(
 
 fn answer_wireguard_tunnel(
     conn: &mut SqliteConnection,
-    tunnel_id_val: i32,
+    tunnel: &crate::models::WireguardTunnel,
     node_id_val: i32,
-    endpoint: Option<String>,
+    endpoint: Option<&str>,
+    parsed_endpoint: Option<std::net::SocketAddr>,
     decline_type: Option<i16>,
     applied_at: chrono::NaiveDateTime,
-) -> Result<(), diesel::result::Error> {
+) -> QueryResult<bool> {
     use crate::schema::wireguard_tunnels::dsl::*;
 
-    let target = wireguard_tunnels.filter(id.eq(tunnel_id_val));
-    let tunnel = target.first::<crate::models::WireguardTunnel>(conn)?;
-
-    if tunnel.node_id_peer1 == node_id_val {
-        if let Some(decline) = decline_type {
-            diesel::update(target)
-                .set((
-                    peer1_answered.eq(decline),
-                    endpoint_peer1.eq(endpoint),
-                    updated_at.eq(applied_at),
-                ))
-                .execute(conn)?;
-        } else {
-            diesel::update(target)
-                .set((
-                    peer1_answered.eq(ext::WireguardAnswered::Answered as i16),
-                    endpoint_peer1.eq(endpoint),
-                    updated_at.eq(applied_at),
-                ))
-                .execute(conn)?;
-        }
-    } else if tunnel.node_id_peer2 == node_id_val {
-        if let Some(decline) = decline_type {
-            diesel::update(target)
-                .set((
-                    peer2_answered.eq(decline),
-                    endpoint_peer2.eq(endpoint),
-                    updated_at.eq(applied_at),
-                ))
-                .execute(conn)?;
-        } else {
-            diesel::update(target)
-                .set((
-                    peer2_answered.eq(ext::WireguardAnswered::Answered as i16),
-                    endpoint_peer2.eq(endpoint),
-                    updated_at.eq(applied_at),
-                ))
-                .execute(conn)?;
-        }
+    let first = tunnel.node_id_peer1 == node_id_val;
+    let (previous_status, previous_endpoint) = if first {
+        (tunnel.peer1_answered, tunnel.endpoint_peer1.as_deref())
     } else {
-        return Err(diesel::result::Error::NotFound);
+        (tunnel.peer2_answered, tunnel.endpoint_peer2.as_deref())
+    };
+    let status = decline_type.unwrap_or(ext::WireguardAnswered::Answered as i16);
+    if previous_status == status
+        && (previous_endpoint == endpoint
+            || parsed_endpoint.is_some_and(|new| previous_endpoint.and_then(|old| old.parse().ok()) == Some(new)))
+    {
+        return Ok(false);
     }
 
-    Ok(())
+    let target = wireguard_tunnels.find(tunnel.id);
+    if first {
+        diesel::update(target)
+            .set((peer1_answered.eq(status), endpoint_peer1.eq(endpoint), updated_at.eq(applied_at)))
+            .execute(conn)?;
+    } else {
+        diesel::update(target)
+            .set((peer2_answered.eq(status), endpoint_peer2.eq(endpoint), updated_at.eq(applied_at)))
+            .execute(conn)?;
+    }
+    Ok(true)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1216,125 +1326,131 @@ struct AnswerResult {
     result: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum AnswerOutcome {
+    /// Recipients are present only when this invocation changed topology.
+    Accepted(Option<(i32, i32)>),
+    Rejected(String),
+}
+
+fn endpoint_conflicts_with_underlay(
+    conn: &mut SqliteConnection,
+    endpoint: std::net::SocketAddr,
+) -> QueryResult<bool> {
+    let conflicts = |a: &str, b: &str| {
+        [a, b].iter().any(|s| s.parse::<std::net::IpAddr>().ok() == Some(endpoint.ip()))
+    };
+    Ok(l2tp_v2_rows(conn)?.iter().any(|r| r.wireguard_tunnel_id.is_some() && conflicts(&r.endpoint_peer1, &r.endpoint_peer2))
+        || all_l2tp_rows(conn)?.iter().any(|r| r.wireguard_tunnel_id.is_some() && conflicts(&r.endpoint_peer1, &r.endpoint_peer2)))
+}
+
+fn apply_new_answer(conn: &mut SqliteConnection, command: &AnswerCommand) -> QueryResult<AnswerOutcome> {
+    use crate::schema::wireguard_tunnels::dsl::wireguard_tunnels;
+    use cat4igp_shared::control::RefreshStage;
+
+    let answer = &command.answer;
+    let tunnel = wireguard_tunnels.find(answer.tunnel_id).first::<crate::models::WireguardTunnel>(conn).optional()?;
+    let Some(tunnel) = tunnel.filter(|t| [t.node_id_peer1, t.node_id_peer2].contains(&command.node_id)) else {
+        return Ok(AnswerOutcome::Rejected("unknown tunnel or unauthorized peer".into()));
+    };
+    let state = crate::refresh::load(conn, tunnel.id)?;
+    let changed = if let Some(refresh) = &answer.refresh {
+        if answer.endpoint.is_some() || answer.decline_type.is_some() {
+            return Ok(AnswerOutcome::Rejected("refresh answer cannot include a legacy answer".into()));
+        }
+        if !matches!(refresh.stage, RefreshStage::Abort | RefreshStage::RolledBack)
+            && let Err(reason) = validate_answer_features(conn, command.node_id, &tunnel, &state)
+        {
+            return Ok(AnswerOutcome::Rejected(reason));
+        }
+        if let Some(endpoint) = refresh.offer.as_ref().and_then(|o| o.endpoint.parse().ok())
+            && endpoint_conflicts_with_underlay(conn, endpoint)?
+        {
+            return Ok(AnswerOutcome::Rejected("invalid tunnel endpoint".into()));
+        }
+        if let Err(reason) = crate::refresh::apply(conn, &tunnel, command.node_id, refresh, command.applied_at)? {
+            return Ok(AnswerOutcome::Rejected(reason));
+        }
+        true
+    } else {
+        if crate::refresh::has_pending(&state) {
+            return Ok(AnswerOutcome::Rejected("refresh in progress".into()));
+        }
+        if answer.decline_type.is_some_and(|value| !matches!(value, 2 | 3)) {
+            return Ok(AnswerOutcome::Rejected("invalid decline type".into()));
+        }
+        let endpoint = answer.endpoint.as_deref();
+        let parsed_endpoint = endpoint.and_then(|value| value.parse::<std::net::SocketAddr>().ok());
+        if endpoint.is_some() {
+            let Some(parsed) = parsed_endpoint else {
+                return Ok(AnswerOutcome::Rejected("invalid tunnel endpoint".into()));
+            };
+            if parsed.ip().is_unspecified() || parsed.ip().is_multicast()
+                || tunnel.endpoint_ipv6 != parsed.is_ipv6() || endpoint_conflicts_with_underlay(conn, parsed)?
+            {
+                return Ok(AnswerOutcome::Rejected("invalid tunnel endpoint".into()));
+            }
+            if let Err(reason) = validate_answer_features(conn, command.node_id, &tunnel, &state) {
+                return Ok(AnswerOutcome::Rejected(reason));
+            }
+        }
+        answer_wireguard_tunnel(conn, &tunnel, command.node_id, endpoint, parsed_endpoint, answer.decline_type, command.applied_at)?
+    };
+    if !changed {
+        return Ok(AnswerOutcome::Accepted(None));
+    }
+    let (a, b) = (tunnel.node_id_peer1, tunnel.node_id_peer2);
+    bump_control_revision_at(conn, a, command.applied_at)?;
+    if a != b {
+        bump_control_revision_at(conn, b, command.applied_at)?;
+    }
+    Ok(AnswerOutcome::Accepted(Some((a, b))))
+}
+
 pub fn apply_answer(
     conn: &mut SqliteConnection,
     command: &AnswerCommand,
-) -> Result<String, diesel::result::Error> {
+) -> QueryResult<AnswerOutcome> {
     use diesel::sql_types::{Text, Timestamp};
     if command.request_id.is_empty() || command.request_id.len() > 256 {
-        return Ok("invalid request ID".into());
+        return Ok(AnswerOutcome::Rejected("invalid request ID".into()));
     }
     // Exact canonical semantic content avoids hash collisions and excludes retry-local time.
     let fingerprint = serde_json::to_string(&command.answer)
         .map_err(|e| diesel::result::Error::SerializationError(Box::new(e)))?;
+    let receipt_key = format!("control_answer_result/{}/{}", command.node_id, command.request_id);
     conn.transaction(|conn| {
         diesel::sql_query("DELETE FROM application_kv WHERE substr(key,1,22)='control_answer_result/' AND json_extract(value,'$.expires_at') <= ?")
             .bind::<Timestamp, _>(command.applied_at)
             .execute(conn)?;
         if let Some(previous) = diesel::sql_query("SELECT json_extract(value,'$.fingerprint') AS fingerprint, json_extract(value,'$.result') AS result FROM application_kv WHERE key = ?")
-            .bind::<Text, _>(format!("control_answer_result/{}/{}", command.node_id, command.request_id))
+            .bind::<Text, _>(&receipt_key)
             .get_result::<AnswerResult>(conn).optional()?
         {
-            return Ok(if previous.fingerprint == fingerprint {
-                previous.result
+            return Ok(if previous.fingerprint != fingerprint {
+                AnswerOutcome::Rejected("request ID reused with different answer".into())
+            } else if previous.result == "accepted" {
+                AnswerOutcome::Accepted(None)
             } else {
-                "request ID reused with different answer".into()
+                AnswerOutcome::Rejected(previous.result)
             });
         }
-        let peers = tunnel_peer_node_ids(conn, command.answer.tunnel_id).optional()?;
-        let result = match peers {
-            Some((peer1, peer2)) if [peer1, peer2].contains(&command.node_id) && command.answer.refresh.is_some() => {
-                if command.answer.endpoint.is_some() || command.answer.decline_type.is_some() {
-                    "refresh answer cannot include a legacy answer".to_string()
-                } else if let Err(error) = if command.answer.refresh.as_ref().is_some_and(|r| matches!(r.stage, cat4igp_shared::control::RefreshStage::Abort | cat4igp_shared::control::RefreshStage::RolledBack)) { Ok(()) } else { validate_answer_features(conn, command.node_id, command.answer.tunnel_id) } {
-                    error
-                } else {
-                    use crate::schema::wireguard_tunnels::dsl as wg;
-                    let tunnel = wg::wireguard_tunnels.find(command.answer.tunnel_id).first::<crate::models::WireguardTunnel>(conn)?;
-                    let refresh = command.answer.refresh.as_ref().unwrap();
-                    let conflict = if let Some(endpoint) = refresh.offer.as_ref().and_then(|o| o.endpoint.parse::<std::net::SocketAddr>().ok()) {
-                        l2tp_v2_rows(conn)?.iter().filter(|r| r.wireguard_tunnel_id.is_some()).any(|r| [&r.endpoint_peer1, &r.endpoint_peer2].iter().any(|s| s.parse::<std::net::IpAddr>().ok() == Some(endpoint.ip())))
-                            || all_l2tp_rows(conn)?.iter().filter(|r| r.wireguard_tunnel_id.is_some()).any(|r| [&r.endpoint_peer1, &r.endpoint_peer2].iter().any(|s| s.parse::<std::net::IpAddr>().ok() == Some(endpoint.ip())))
-                    } else { false };
-                    if conflict { "invalid tunnel endpoint".into() } else {
-                        match crate::refresh::apply(conn, &tunnel, command.node_id, refresh, command.applied_at)? {
-                            Err(error) => error,
-                            Ok(()) => {
-                                bump_control_revision_at(conn, peer1, command.applied_at)?;
-                                if peer2 != peer1 { bump_control_revision_at(conn, peer2, command.applied_at)?; }
-                                "accepted".into()
-                            }
-                        }
-                    }
-                }
-            }
-            Some((peer1, peer2)) if [peer1, peer2].contains(&command.node_id) => {
-                let invalid_endpoint = command.answer.endpoint.as_deref().is_some_and(|value| {
-                    match value.parse::<std::net::SocketAddr>() {
-                        Ok(endpoint) => endpoint.ip().is_unspecified() || endpoint.ip().is_multicast(),
-                        Err(_) => true,
-                    }
-                });
-                let wrong_family = match command.answer.endpoint.as_deref().and_then(|v| v.parse::<std::net::SocketAddr>().ok()) {
-                    Some(endpoint) => tunnel_endpoint_ipv6(conn, command.answer.tunnel_id)? != endpoint.is_ipv6(),
-                    None => false,
-                };
-                let underlay_conflict = if let Some(ip) = command.answer.endpoint.as_deref().and_then(|s| s.parse::<std::net::SocketAddr>().ok()).map(|s| s.ip()) {
-                    l2tp_v2_rows(conn)?.iter().filter(|r| r.wireguard_tunnel_id.is_some()).any(|r| [&r.endpoint_peer1, &r.endpoint_peer2].iter().any(|s| s.parse::<std::net::IpAddr>().ok() == Some(ip)))
-                        || all_l2tp_rows(conn)?.iter().filter(|r| r.wireguard_tunnel_id.is_some()).any(|r| [&r.endpoint_peer1, &r.endpoint_peer2].iter().any(|s| s.parse::<std::net::IpAddr>().ok() == Some(ip)))
-                } else { false };
-                let refresh_pending = crate::refresh::has_pending(&crate::refresh::load(conn, command.answer.tunnel_id)?);
-                if refresh_pending {
-                    "refresh in progress".to_string()
-                } else if command.answer.decline_type.is_some_and(|value| !matches!(value, 2 | 3)) {
-                    "invalid decline type".to_string()
-                } else if invalid_endpoint || wrong_family || underlay_conflict {
-                    "invalid tunnel endpoint".to_string()
-                } else {
-                    answer_wireguard_tunnel(conn, command.answer.tunnel_id, command.node_id,
-                        command.answer.endpoint.clone(), command.answer.decline_type, command.applied_at)?;
-                    bump_control_revision_at(conn, peer1, command.applied_at)?;
-                    if peer2 != peer1 {
-                        bump_control_revision_at(conn, peer2, command.applied_at)?;
-                    }
-                    "accepted".to_string()
-                }
-            }
-            _ => "unknown tunnel or unauthorized peer".to_string(),
+        let outcome = apply_new_answer(conn, command)?;
+        let result = match &outcome {
+            AnswerOutcome::Accepted(_) => "accepted",
+            AnswerOutcome::Rejected(reason) => reason.as_str(),
         };
         // ponytail: 24-hour durable answer retries; extend with replicated client retry contracts before HA rollout.
         let expires_at = command.applied_at.checked_add_signed(chrono::Duration::hours(24))
             .ok_or(diesel::result::Error::RollbackTransaction)?;
         diesel::sql_query("INSERT INTO application_kv (key, value) VALUES (?, json_object('fingerprint', ?, 'result', ?, 'expires_at', ?))")
-            .bind::<Text, _>(format!("control_answer_result/{}/{}", command.node_id, command.request_id))
+            .bind::<Text, _>(&receipt_key)
             .bind::<Text, _>(&fingerprint)
-            .bind::<Text, _>(&result)
+            .bind::<Text, _>(result)
             .bind::<Timestamp, _>(expires_at)
             .execute(conn)?;
-        Ok(result)
+        Ok(outcome)
     })
-}
-
-pub(crate) fn accepted_answer_recipients(
-    conn: &mut SqliteConnection,
-    node: i32,
-    request: &str,
-    answer: &cat4igp_shared::control::TunnelAnswer,
-) -> Result<Vec<i32>, diesel::result::Error> {
-    use diesel::sql_types::Text;
-    let previous = diesel::sql_query("SELECT json_extract(value,'$.fingerprint') AS fingerprint, json_extract(value,'$.result') AS result FROM application_kv WHERE key = ?")
-        .bind::<Text, _>(format!("control_answer_result/{node}/{request}"))
-        .get_result::<AnswerResult>(conn).optional()?;
-    let fingerprint = serde_json::to_string(answer)
-        .map_err(|e| diesel::result::Error::SerializationError(Box::new(e)))?;
-    if !previous.is_some_and(|p| p.result == "accepted" && p.fingerprint == fingerprint) {
-        return Ok(Vec::new());
-    }
-    let (a, b) = tunnel_peer_node_ids(conn, answer.tunnel_id)?;
-    if ![a, b].contains(&node) {
-        return Ok(Vec::new());
-    }
-    Ok(if a == b { vec![a] } else { vec![a, b] })
 }
 
 pub fn tunnel_peer_node_ids(
@@ -1346,17 +1462,6 @@ pub fn tunnel_peer_node_ids(
     wireguard_tunnels
         .filter(id.eq(tunnel_id_val))
         .select((node_id_peer1, node_id_peer2))
-        .first(conn)
-}
-
-pub fn tunnel_endpoint_ipv6(
-    conn: &mut SqliteConnection,
-    tunnel_id_val: i32,
-) -> Result<bool, diesel::result::Error> {
-    use crate::schema::wireguard_tunnels::dsl::*;
-    wireguard_tunnels
-        .filter(id.eq(tunnel_id_val))
-        .select(endpoint_ipv6)
         .first(conn)
 }
 

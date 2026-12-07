@@ -174,11 +174,14 @@ impl DaemonMemory {
     }
 
     pub async fn inactive_wireguard_mapped_addr(&self, tunnel_id: i32, detector: &crate::network::PublicIpDetector, port: u16, ipv6: bool) -> Result<std::net::SocketAddr, String> {
-        let tunnels = self.wireguard.lock().await;
-        if tunnels.contains_key(&tunnel_id) {
-            return Err("tunnel became active before STUN mapping discovery".into());
-        }
-        detector.mapped_addr_from_port(port, ipv6).await
+        let socket = {
+            let tunnels = self.wireguard.lock().await;
+            if tunnels.contains_key(&tunnel_id) {
+                return Err("tunnel became active before STUN mapping discovery".into());
+            }
+            crate::network::PublicIpDetector::bind_mapping_port(port, ipv6).await?
+        };
+        detector.probe_bound_mapping(socket, ipv6).await
     }
 
     pub async fn disconnected_tunnel_ids(&self) -> Vec<i32> {

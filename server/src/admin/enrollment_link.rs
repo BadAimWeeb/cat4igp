@@ -227,7 +227,7 @@ mod tests {
 
         let mut conn = diesel::SqliteConnection::establish(":memory:").unwrap();
         crate::db::migrate(&mut conn, true).unwrap();
-        let (jobs, mut queue) = tokio::sync::mpsc::channel(4);
+        let (jobs, mut queue) = crate::database_channel(4);
         let worker = tokio::spawn(async move {
             while let Some(job) = queue.recv().await {
                 let crate::DatabaseJob::Admin { operation: operation @ Operation::SessionRevoked(_), reply } = job else {

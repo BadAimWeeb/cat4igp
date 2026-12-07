@@ -90,6 +90,12 @@ impl PublicIpDetector {
         Ok(())
     }
 
+    pub(crate) async fn init_mapping(&mut self, ipv6: bool) -> Result<(), String> {
+        if ipv6 { self.ipv6_servers = Self::fetch_ipv6_servers().await?; }
+        else { self.ipv4_servers = Self::fetch_ipv4_servers().await?; }
+        Ok(())
+    }
+
     /// Set the timeout for STUN queries
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -292,14 +298,19 @@ impl PublicIpDetector {
         self.probe_mapping(port, ipv6).await
     }
 
+    pub(crate) async fn bind_mapping_port(port: u16, ipv6: bool) -> Result<UdpSocket, String> {
+        if port == 0 { return Err("cannot discover a tunnel mapping for UDP port 0".into()); }
+        let ip: IpAddr = if ipv6 { Ipv6Addr::UNSPECIFIED.into() } else { Ipv4Addr::UNSPECIFIED.into() };
+        UdpSocket::bind(std::net::SocketAddr::new(ip, port)).await
+            .map_err(|error| format!("failed to bind tunnel UDP port {port}: {error}"))
+    }
+
     async fn probe_mapping(&self, port: u16, ipv6: bool) -> Result<std::net::SocketAddr, String> {
-        let socket = UdpSocket::bind(if ipv6 {
-            format!("[::]:{port}")
-        } else {
-            format!("0.0.0.0:{port}")
-        })
-        .await
-        .map_err(|error| format!("failed to bind tunnel UDP port {port}: {error}; an active WireGuard or FEC transport owns its socket, so its mapping cannot be queried by binding another socket"))?;
+        let socket = Self::bind_mapping_port(port, ipv6).await?;
+        self.probe_bound_mapping(socket, ipv6).await
+    }
+
+    pub(crate) async fn probe_bound_mapping(&self, socket: UdpSocket, ipv6: bool) -> Result<std::net::SocketAddr, String> {
         let mut servers = if ipv6 {
             self.ipv6_servers.clone()
         } else {

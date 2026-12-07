@@ -17,7 +17,7 @@ use axum::{
     routing::{get, post},
 };
 use diesel::{
-    dsl::{exists, not},
+    dsl::exists,
     prelude::*,
     sql_types::{Integer, Nullable, Text},
 };
@@ -356,6 +356,13 @@ fn topology_mutation(
     command: &Mutation,
 ) -> Result<Result<Option<String>, String>, Error> {
     use diesel::prelude::*;
+    let started = std::time::Instant::now();
+    let mesh_edit = match &command.action {
+        Action::UpdateMesh { id, .. } | Action::SetMeshMtu { id, .. } => Some(*id),
+        _ => None,
+    };
+    let (mut wireguard_time, mut l2tp_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let mut wireguard_profile = None;
     let openvpn_link = match &command.action {
         Action::CreateOpenvpnTunnel { listener_node_id, dialer_node_id, link } => Some(link.resolve(conn, *listener_node_id, *dialer_node_id)?),
         Action::UpdateOpenvpnPins { id, fingerprints } => Some(crate::openvpn::confirmed_pin_update(conn, *id, *fingerprints)?),
@@ -630,14 +637,17 @@ fn topology_mutation(
         let move_links = previous != families || mtu_changed || sharing.is_some();
         Some((mesh, sharing, previous, move_links, l2tp))
     } else { None };
+    let ownership_check = || diesel::dsl::sql::<diesel::sql_types::Bool>(
+        "NOT EXISTS (SELECT 1 FROM application_kv \
+         WHERE key >= 'tunnel_intent/' || wireguard_tunnels.id || '/' \
+           AND key < 'tunnel_intent/' || wireguard_tunnels.id || '0')",
+    ); // '/' and its immediate successor '0' bound the canonical key prefix.
+    let ownership_start = std::time::Instant::now();
     // ponytail: untracked legacy writers retain ambiguous ownership; upgrade all writers before removing this guard.
     diesel::insert_into(tunnel_intents::table)
         .values(
             wireguard_tunnels::table
-                .filter(not(exists(
-                    tunnel_intents::table
-                        .filter(tunnel_intents::tunnel_id.eq(wireguard_tunnels::id)),
-                )))
+                .filter(ownership_check())
                 .select((
                     wireguard_tunnels::id,
                     "legacy".into_sql::<Text>(),
@@ -650,20 +660,17 @@ fn topology_mutation(
             tunnel_intents::mesh_id,
         ))
         .execute(conn)?;
+    let ownership_time = ownership_start.elapsed();
+    let before_start = std::time::Instant::now();
     // Capture recipients before deleting edges; also include all current identities for additions.
     let recipients = crate::schema::node_control_identities::table
         .select(crate::schema::node_control_identities::node_id)
         .order(crate::schema::node_control_identities::node_id)
         .load::<i32>(conn)?;
-    let before = recipients
-        .iter()
-        .map(|&id| {
-            Ok((
-                id,
-                serde_json::to_value(crate::db::topology_snapshot(conn, id, 0)?)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+    let before = recipients.into_iter().map(|id| {
+        crate::db::topology_snapshot(conn, id, 0).map(|snapshot| (id, snapshot))
+    }).collect::<Result<Vec<_>, _>>()?;
+    let before_time = before_start.elapsed();
     match &command.action {
         Action::CreateWireguardTunnel { node_id_peer1, node_id_peer2, mtu, ipv6, force_duplicate } => {
             crate::db::create_manual_wireguard_at(conn, *node_id_peer1, *node_id_peer2, *mtu, *ipv6, *force_duplicate, command.applied_at)?;
@@ -722,11 +729,15 @@ fn topology_mutation(
                 mesh_groups::auto_wireguard_faketcp.eq(mesh.auto_wireguard_faketcp),
             )).execute(conn)?;
             if *move_links {
-                crate::db::change_mesh_wireguard_families(conn, mesh, previous, *sharing, command.applied_at)?;
+                let stage = std::time::Instant::now();
+                wireguard_profile = Some(crate::db::change_mesh_wireguard_families(conn, mesh, previous, *sharing, command.applied_at)?);
+                wireguard_time = stage.elapsed();
             }
             if let Some(policy) = l2tp { crate::mesh_l2tp::set_policy(conn, *id, *policy)?; }
             if *move_links || l2tp.is_some() {
+                let stage = std::time::Instant::now();
                 crate::mesh_l2tp::reconcile(conn, None)?;
+                l2tp_time = stage.elapsed();
             }
             if let Some(policy) = &openvpn_policy {
                 crate::mesh_openvpn::set_policy(conn, *id, policy.as_ref().map(|(family, mtu)| (family.as_str(), *mtu)))?;
@@ -748,7 +759,9 @@ fn topology_mutation(
                 .set(mesh_groups::auto_wireguard_mtu.eq(mtu))
                 .execute(conn)?;
             let mesh = mesh_groups::table.find(id).first(conn)?;
-            crate::db::move_mesh_wireguard(conn, &mesh, None, command.applied_at)?;
+            let stage = std::time::Instant::now();
+            wireguard_profile = Some(crate::db::move_mesh_wireguard(conn, &mesh, None, command.applied_at)?);
+            wireguard_time = stage.elapsed();
         }
         Action::SetMeshWireguardSharing { id, dedicated_wireguard } => {
             let mesh = mesh_groups::table.find(id).first(conn)?;
@@ -858,25 +871,40 @@ fn topology_mutation(
         }
         Action::DeleteNode { .. } => { crate::mesh_openvpn::reconcile(conn, None, command.applied_at)?; }
         Action::SetMeshMtu { .. } | Action::SetMeshWireguardSharing { .. } => {
+            let stage = std::time::Instant::now();
             crate::mesh_l2tp::reconcile(conn, None)?;
+            l2tp_time = stage.elapsed();
         }
         _ => {}
     }
+    let cleanup_start = std::time::Instant::now();
     // No foreign-key cascade assumptions. Unknown ownership is preserved, never guessed away.
-    diesel::delete(wireguard_tunnels::table.filter(not(exists(
-        tunnel_intents::table.filter(tunnel_intents::tunnel_id.eq(wireguard_tunnels::id)),
-    ))))
+    diesel::delete(wireguard_tunnels::table.filter(ownership_check()))
     .execute(conn)?;
     crate::tunnel::remove_orphaned(conn)?;
+    let cleanup_time = cleanup_start.elapsed();
+    let after_start = std::time::Instant::now();
+    let recipients = before.len();
     let mut affected = Vec::new();
     for (id, old) in before {
         if crate::db::control_identity_for_node(conn, id)
             .optional()?
             .is_some()
-            && serde_json::to_value(crate::db::topology_snapshot(conn, id, 0)?)? != old
+            && crate::db::topology_snapshot(conn, id, 0)? != old
         {
             crate::db::bump_control_revision_at(conn, id, command.applied_at)?;
             affected.push(id);
+        }
+    }
+    if let Some(id) = mesh_edit {
+        eprintln!("[mesh-mutation] mesh={id} recipients={recipients} affected={} ownership_ms={} before_snapshot_ms={} wireguard_ms={} l2tp_ms={} cleanup_ms={} after_snapshot_and_revisions_ms={} total_ms={}",
+            affected.len(), ownership_time.as_millis(), before_time.as_millis(), wireguard_time.as_millis(), l2tp_time.as_millis(),
+            cleanup_time.as_millis(), after_start.elapsed().as_millis(), started.elapsed().as_millis());
+        if let Some(p) = wireguard_profile {
+            eprintln!("[mesh-wireguard] mesh={id} scanned={} lookups={} moved={} reused={} created={} pool_loads={} address_allocations={} scan_ms={} lookup_ms={} movement_ms={} create_ms={} reuse_ms={} pool_load_ms={} allocate_ms={}",
+                p.scanned, p.lookups, p.moved, p.reused, p.created, p.address_pool_loads, p.address_allocations,
+                p.scan_time.as_millis(), p.lookup_time.as_millis(), p.move_time.as_millis(), p.create_time.as_millis(),
+                p.reuse_time.as_millis(), p.address_pool_load_time.as_millis(), p.address_allocate_time.as_millis());
         }
     }
     Ok(Ok(Some(
@@ -2136,7 +2164,7 @@ mod tests {
             .unwrap()
             .is_ok()
         );
-        let (jobs, mut work) = tokio::sync::mpsc::channel(8);
+        let (jobs, mut work) = crate::database_channel(8);
         let worker = tokio::spawn(async move {
             let mut calls = (0, 0, 0);
             while let Some(job) = work.recv().await {
@@ -2324,7 +2352,7 @@ mod tests {
         )));
         assert_eq!(request(retired, "GET", "me", "", "").await.0, 401);
 
-        let (unavailable_jobs, unavailable_work) = tokio::sync::mpsc::channel(1);
+        let (unavailable_jobs, unavailable_work) = crate::database_channel(1);
         drop(unavailable_work);
         let (unavailable, server5) = start(unavailable_jobs).await;
         assert_eq!(

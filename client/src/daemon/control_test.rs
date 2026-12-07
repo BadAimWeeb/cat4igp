@@ -26,7 +26,7 @@ async fn wire_server(
             gossipsub: gossipsub(key).unwrap(),
         },
         peer,
-        SwarmConfig::with_tokio_executor(),
+        SwarmConfig::with_tokio_executor().with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT),
     );
     swarm
         .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
@@ -62,6 +62,80 @@ async fn unreachable_bootstrap_does_not_block_reachable_address() {
     )).await.unwrap().unwrap();
     assert!(matches!(response, ControlResponse::Rejected(message) if message == "received"));
     server.abort();
+}
+
+#[tokio::test]
+async fn enrolled_requests_share_one_authenticated_connection() {
+    let authority = libp2p::identity::Keypair::generate_ed25519();
+    let psk = format!("/key/swarm/psk/1.0.0/\n/base16/\n{}", "12".repeat(32));
+    let (mut swarm, address) = wire_server(&authority, psk.parse().unwrap()).await;
+    let mut config = crate::config::ServerConfig::new(String::new(), String::new());
+    config.control_private_network_key = Some(psk);
+    config.controller_peer_id = Some(authority.public().to_peer_id().to_string());
+    config.controller_signing_key = Some(authority.public().encode_protobuf().iter().map(|byte| format!("{byte:02x}")).collect());
+    config.control_node_id = Some(1);
+    config.ensure_control_encryption_key().unwrap();
+    config.control_bootstrap_addresses = vec![
+        format!("/ip4/192.0.2.1/tcp/65000/p2p/{}", authority.public().to_peer_id()),
+        address.to_string(),
+    ];
+    let client = config.ensure_control_keypair().unwrap().public().to_peer_id();
+    let (updates, _updates) = mpsc::channel(1);
+    let current = std::sync::Arc::new(tokio::sync::Mutex::new(Some(config.clone())));
+    let plane = start(config, updates, current).unwrap();
+
+    let server = async {
+        let mut connection = None;
+        let mut connections = 0;
+        let mut answered = 0;
+        let mut writes = 0;
+        loop {
+            match swarm.select_next_some().await {
+                SwarmEvent::ConnectionEstablished { peer_id, connection_id, .. } => {
+                    assert_eq!(peer_id, client);
+                    connections += 1;
+                    connection = Some(connection_id);
+                }
+                SwarmEvent::Behaviour(ControlBehaviourEvent::RequestResponse(request_response::Event::Message {
+                    peer,
+                    connection_id,
+                    message: request_response::Message::Request { request, channel, .. },
+                })) => {
+                    assert_eq!(peer, client);
+                    assert_eq!(Some(connection_id), connection);
+                    match request {
+                        ControlRequest::Snapshot => {
+                            answered += 1;
+                            let response = ControlResponse::Rejected(format!("{connections}:{answered}"));
+                            swarm.behaviour_mut().request_response.send_response(channel, response).unwrap();
+                        }
+                        ControlRequest::WireguardStats(_) => {
+                            writes += 1;
+                            assert_eq!(writes, 1, "an RPC with an unknown outcome was replayed");
+                            assert!(swarm.close_connection(connection_id));
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    let requests = async {
+        for expected in ["1:1", "1:2", "1:3"] {
+            let response = plane.request(ControlRequest::Snapshot).await.unwrap();
+            assert!(matches!(response, ControlResponse::Rejected(message) if message == expected));
+        }
+        assert!(plane.request(ControlRequest::WireguardStats(Vec::new())).await.is_err());
+        let response = plane.request(ControlRequest::Snapshot).await.unwrap();
+        assert!(matches!(response, ControlResponse::Rejected(message) if message == "2:4"));
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = server => unreachable!(),
+            _ = requests => {},
+        }
+    }).await.unwrap();
 }
 
 #[tokio::test]

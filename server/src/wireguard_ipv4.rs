@@ -46,25 +46,25 @@ impl LinkPool {
         }
         None
     }
+
+    /// Persist a pair for a WireGuard tunnel whose allocation key is known to be absent.
+    pub(crate) fn allocate_wireguard(&mut self, conn: &mut SqliteConnection, id: i32) -> QueryResult<[Ipv4Addr; 2]> {
+        let start = (id as u32).wrapping_mul(0x9e37_79b9) % PAIRS;
+        let pair = self.take(start).ok_or(Error::RollbackTransaction)?;
+        use crate::schema::application_kv::dsl::*;
+        diesel::insert_into(application_kv).values((key.eq(format!("{PREFIX}{id}")), value.eq(serde_json::to_string(&pair).map_err(|_| invalid())?))).execute(conn)?;
+        Ok(pair)
+    }
 }
 
 pub(crate) fn ensure(conn: &mut SqliteConnection, id: i32) -> QueryResult<[Ipv4Addr; 2]> {
     if let Some(pair) = load(conn, id)? { return Ok(pair); }
-    let mut pool = LinkPool::load(conn)?;
-    allocate(conn, id, &mut pool)
+    LinkPool::load(conn)?.allocate_wireguard(conn, id)
 }
 
 pub(crate) fn ensure_from_pool(conn: &mut SqliteConnection, id: i32, pool: &mut LinkPool) -> QueryResult<[Ipv4Addr; 2]> {
     if let Some(pair) = load(conn, id)? { return Ok(pair); }
-    allocate(conn, id, pool)
-}
-
-fn allocate(conn: &mut SqliteConnection, id: i32, pool: &mut LinkPool) -> QueryResult<[Ipv4Addr; 2]> {
-    let start = (id as u32).wrapping_mul(0x9e37_79b9) % PAIRS;
-    let pair = pool.take(start).ok_or(Error::RollbackTransaction)?;
-    use crate::schema::application_kv::dsl::*;
-    diesel::insert_into(application_kv).values((key.eq(format!("{PREFIX}{id}")), value.eq(serde_json::to_string(&pair).map_err(|_| invalid())?))).execute(conn)?;
-    Ok(pair)
+    pool.allocate_wireguard(conn, id)
 }
 
 #[test]
@@ -124,4 +124,45 @@ fn wireguard_ipv4_allocations_are_stable_and_distinct() {
         assert!((1..=254).contains(&first.octets()[2]));
         assert_eq!(u32::from(first) ^ 1, u32::from(second));
     }
+}
+
+#[test]
+fn mesh_mtu_move_allocates_for_reused_and_new_links_in_intent_order() {
+    use crate::schema::{mesh_groups, tunnel_intents, wireguard_tunnels};
+    use diesel::connection::SimpleConnection;
+
+    let mut conn = SqliteConnection::establish(":memory:").unwrap();
+    crate::db::migrate(&mut conn, true).unwrap();
+    conn.batch_execute("INSERT INTO nodes(id,name,auth_key) VALUES(1,'a','a'),(2,'b','b'),(3,'c','c'),(4,'d','d');
+        INSERT INTO mesh_groups(id,name,auto_wireguard,auto_wireguard_mtu,created_at) VALUES
+            (1,'mesh',1,1380,'2026-01-01 00:00:00'),(2,'dedicated',1,1380,'2026-01-01 00:00:00');
+        INSERT INTO wireguard_tunnels(id,node_id_peer1,node_id_peer2,endpoint_ipv6,mtu) VALUES
+            (1,1,2,0,1420),(2,2,1,0,1380),(3,1,3,0,1420),(4,1,4,0,1420),(5,4,1,0,1380),
+            (6,1,3,0,1380),(7,1,2,0,1380);
+        INSERT INTO tunnel_intents VALUES(1,'mesh',1),(1,'manual',0),(2,'manual',0),(3,'mesh',1),
+            (4,'mesh',1),(5,'manual',0),(6,'mesh',2),(7,'manual',0);
+        INSERT INTO application_kv VALUES('mesh_dedicated_wireguard/2','true');
+        UPDATE application_kv SET value='12545' WHERE key='management_id/tunnel';").unwrap();
+    let original = ensure(&mut conn, 5).unwrap();
+    let mesh = mesh_groups::table.find(1).first::<crate::models::MeshGroup>(&mut conn).unwrap();
+
+    // IDs 2 and 12546 hash to the same initial address pair; the earlier intent gets it.
+    let start = 2_u32.wrapping_mul(0x9e37_79b9) % PAIRS;
+    let mut expected = LinkPool::load(&mut conn).unwrap();
+    let first = expected.take(start).unwrap();
+    let second = expected.take(start).unwrap();
+    let profile = conn.immediate_transaction(|conn| crate::db::move_mesh_wireguard(conn, &mesh, None, mesh.created_at)).unwrap();
+
+    assert_eq!(load(&mut conn, 2).unwrap(), Some(first));
+    assert_eq!(load(&mut conn, 12546).unwrap(), Some(second));
+    assert_eq!(load(&mut conn, 5).unwrap(), Some(original));
+    assert_eq!(wireguard_tunnels::table.find(12546).select((wireguard_tunnels::node_id_peer1,
+        wireguard_tunnels::node_id_peer2, wireguard_tunnels::mtu)).first::<(i32, i32, i32)>(&mut conn).unwrap(), (1, 3, 1380));
+    assert_eq!(tunnel_intents::table.select((tunnel_intents::tunnel_id, tunnel_intents::kind, tunnel_intents::mesh_id))
+        .order((tunnel_intents::tunnel_id, tunnel_intents::kind)).load::<(i32, String, i32)>(&mut conn).unwrap(), [
+            (1, "manual".to_owned(), 0), (2, "manual".to_owned(), 0), (2, "mesh".to_owned(), 1),
+            (5, "manual".to_owned(), 0), (5, "mesh".to_owned(), 1), (6, "mesh".to_owned(), 2),
+            (7, "manual".to_owned(), 0), (12546, "mesh".to_owned(), 1),
+        ]);
+    assert_eq!(profile.address_pool_loads, 1);
 }

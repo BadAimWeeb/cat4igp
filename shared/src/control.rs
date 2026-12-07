@@ -456,7 +456,7 @@ pub enum RefreshStage { Offer, Ready, Switched, Abort, RolledBack }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RefreshAnswer { pub generation: u64, pub stage: RefreshStage, pub offer: Option<RefreshOffer> }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct WireguardTunnelInfo {
     pub tunnel_id: i32,
     pub peer_node_id: i32,
@@ -523,13 +523,13 @@ impl std::fmt::Debug for L2tpV2TunnelInfo {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct L2tpAvailability {
     pub v2: bool,
     pub v3: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TopologySnapshot {
     pub node_id: i32,
     pub revision: i64,

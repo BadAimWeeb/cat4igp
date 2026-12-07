@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test(flavor = "current_thread")]
 async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_writes() {
     use diesel::connection::SimpleConnection;
-    let (jobs, work) = tokio::sync::mpsc::channel(DATABASE_QUEUE_CAPACITY);
+    let (jobs, work) = database_channel(DATABASE_QUEUE_CAPACITY);
     let (completed, _results) = tokio::sync::mpsc::channel(DATABASE_QUEUE_CAPACITY);
     let (release, gate) = std::sync::mpsc::channel();
     let (started, ready) = tokio::sync::oneshot::channel();
@@ -62,6 +62,12 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
         overloaded,
         Err((axum::http::StatusCode::SERVICE_UNAVAILABLE, _))
     ));
+    let saturated = jobs.snapshot();
+    assert_eq!(saturated.queue_depth, DATABASE_QUEUE_CAPACITY);
+    assert_eq!(saturated.jobs_accepted, DATABASE_QUEUE_CAPACITY as u64);
+    assert_eq!(saturated.jobs_finished, 0);
+    assert_eq!(saturated.rejected_full, 1);
+    assert!(saturated.oldest_queued_ms.is_some());
     // Even a single-thread executor continues polling while the worker is blocked.
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         tokio::task::yield_now().await;
@@ -112,11 +118,14 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
         conflict,
         Err((axum::http::StatusCode::CONFLICT, _))
     ));
+    let drained = jobs.snapshot();
+    assert_eq!(drained.queue_depth, 0);
+    assert_eq!(drained.oldest_queued_ms, None);
     drop(jobs);
     worker.await.unwrap();
 
     // SQL failure is reported, and the worker closing drops pending reply senders.
-    let (jobs, work) = tokio::sync::mpsc::channel(1);
+    let (jobs, work) = database_channel(1);
     let (reply, result) = tokio::sync::oneshot::channel();
     assert!(
         jobs.try_send(DatabaseJob::Invite {
@@ -148,7 +157,7 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
     .await
     .unwrap();
     assert!(result.await.unwrap().is_err());
-    let (jobs, work) = tokio::sync::mpsc::channel(1);
+    let (jobs, work) = database_channel(1);
     let (reply, result) = tokio::sync::oneshot::channel();
     assert!(
         jobs.try_send(DatabaseJob::Invite {
@@ -168,8 +177,8 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
     .await;
     assert!(failed.unwrap_err().is_panic());
     assert!(result.await.is_err());
-    assert!(jobs.is_closed());
-    let (jobs, work) = tokio::sync::mpsc::channel(1);
+    assert!(jobs.sender.is_closed());
+    let (jobs, work) = database_channel(1);
     drop(work);
     let unavailable = router::operator::create_invite(
         axum::extract::State(jobs),
@@ -181,6 +190,103 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
         unavailable,
         Err((axum::http::StatusCode::SERVICE_UNAVAILABLE, _))
     ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn authoritative_readiness_tracks_stalled_worker_and_recovers() {
+    use axum::{Router, routing::get};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (jobs, mut work) = database_channel(1);
+    let (listening, listening_state) = tokio::sync::watch::channel(false);
+    let app = Router::new().route("/", get(|| async { "static root" }))
+        .merge(router::readiness_router(jobs.clone(), listening_state));
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = http.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(http, app).await.unwrap() });
+
+    let request = |path: &'static str| async move {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(3), socket.read_to_end(&mut bytes)).await.unwrap().unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+        let status = headers.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        (status, headers.to_ascii_lowercase(), body.to_owned())
+    };
+    let ready = || async {
+        let (status, headers, body) = request("/readyz").await;
+        assert!(headers.contains("\r\ncache-control: no-store"));
+        if status == 503 { assert!(headers.contains("\r\nretry-after: 1")); }
+        (status, serde_json::from_str::<serde_json::Value>(&body).unwrap())
+    };
+
+    let (status, report) = ready().await;
+    assert_eq!(status, 503);
+    assert_eq!(report["reason"], "not_listening");
+    listening.send_replace(true);
+
+    let (reply, _result) = tokio::sync::oneshot::channel();
+    assert!(jobs.try_send(DatabaseJob::Admin { operation: admin::Operation::Status, reply }).is_ok());
+    let (status, report) = ready().await;
+    assert_eq!(status, 503);
+    assert_eq!(report["queue_depth"], 1);
+    assert_eq!(report["queue_capacity"], 1);
+    assert_eq!(report["reason"], "queue_full");
+    assert_eq!(report["rejected_full"], 1);
+    assert_eq!(request("/").await.0, 200);
+
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let (processed, drained) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut conn = diesel::SqliteConnection::establish(":memory:").unwrap();
+        crate::db::migrate(&mut conn, true).unwrap();
+        {
+            let (_job, _active) = work.blocking_recv().unwrap();
+            entered.send(()).unwrap();
+            gate.recv().unwrap();
+        }
+        let (job, active) = work.blocking_recv().unwrap();
+        let DatabaseJob::Readiness(reply) = job else { panic!("expected a readiness probe") };
+        drop(active);
+        // Release the queued probe, then let subsequent checks use the real worker.
+        drop(reply);
+        processed.send(()).unwrap();
+        database_worker(conn, work, tokio::sync::mpsc::channel(1).0,
+            identity::Keypair::generate_ed25519(), "test".into(), String::new(),
+            tokio::sync::watch::channel(()).0);
+    });
+    started.await.unwrap();
+    assert_eq!(jobs.snapshot().queue_depth, 0);
+    assert!(jobs.snapshot().active_job_ms.is_some());
+    let (first, second) = tokio::join!(ready(), ready());
+    for (status, report) in [first, second] {
+        assert_eq!(status, 503);
+        assert_eq!(report["reason"], "deadline");
+        assert_eq!(report["queue_depth"], 1);
+        assert_eq!(report["jobs_accepted"], 2);
+        assert_eq!(report["rejected_full"], 1);
+        assert!(report["oldest_queued_ms"].as_u64().unwrap() > 0);
+        assert!(report["active_job_ms"].as_u64().unwrap() > 0);
+    }
+    release.send(()).unwrap();
+    drained.await.unwrap();
+    let (status, report) = ready().await;
+    assert_eq!(status, 200);
+    assert_eq!(report["ready"], true);
+    assert_eq!(report["queue_depth"], 0);
+    assert!(report["active_job_ms"].is_null());
+    assert!(report["oldest_queued_ms"].is_null());
+    assert_eq!(report["jobs_accepted"], 3);
+    assert_eq!(report["jobs_finished"], 3);
+    assert!(report["max_queue_wait_ms"].as_u64().unwrap() > 0);
+
+    server.abort();
+    let _ = server.await;
+    drop(jobs);
+    worker.await.unwrap();
 }
 
 #[test]
@@ -292,6 +398,76 @@ fn authenticated_client_version_is_reported_without_openvpn() {
     }
 }
 
+#[test]
+fn equivalent_signed_wireguard_answers_do_not_publish_topology() {
+    use cat4igp_shared::control::{ControlRequest, ControlResponse, FeatureSupport, MessageMeta, TunnelAnswer, seal_tunnel_answer};
+    use diesel::{connection::SimpleConnection, prelude::*, sql_types::Text};
+
+    let mut conn = diesel::SqliteConnection::establish(":memory:").unwrap();
+    crate::db::migrate(&mut conn, true).unwrap();
+    let controller = identity::Keypair::generate_ed25519();
+    let client = identity::Keypair::generate_ed25519();
+    let peer = client.public().to_peer_id();
+    let encryption = x25519_dalek::StaticSecret::from([42; 32]);
+    let public_key = hex_encode(x25519_dalek::PublicKey::from(&encryption).as_bytes());
+    crate::db::set_setting(&mut conn, "control_encryption_private_key", &hex_encode(&encryption.to_bytes())).unwrap();
+    conn.batch_execute("INSERT INTO nodes (id, name, auth_key) VALUES (1, 'a', 'a'), (2, 'b', 'b');
+        INSERT INTO node_control_identities (node_id, peer_id, signing_key, encryption_key) VALUES (2, 'b', 'b', 'b');
+        INSERT INTO application_kv VALUES ('wireguard_key/1', json_object('public_key','key1')), ('wireguard_key/2', json_object('public_key','key2'));
+        INSERT INTO wireguard_tunnels (id, node_id_peer1, node_id_peer2, endpoint_ipv6) VALUES (1, 1, 2, 1);").unwrap();
+    diesel::sql_query("INSERT INTO node_control_identities (node_id, peer_id, signing_key, encryption_key) VALUES (1, ?, ?, 'a')")
+        .bind::<Text, _>(peer.to_string())
+        .bind::<Text, _>(hex_encode(&client.public().encode_protobuf()))
+        .execute(&mut conn).unwrap();
+    for node in [1, 2] {
+        crate::db::set_feature_support(&mut conn, node, FeatureSupport {
+            wireguard: true, ..Default::default()
+        }).unwrap();
+    }
+    let request = |signer: &identity::Keypair, id: u8, endpoint: &str| {
+        let now = chrono::Utc::now().timestamp_millis();
+        ControlRequest::TunnelAnswerEnvelope(seal_tunnel_answer(signer, &public_key, MessageMeta {
+            message_id: format!("{id:032x}"), network_id: "test".into(), recipient_node_id: 1,
+            issued_at_ms: now, expires_at_ms: now + 60_000, topology_revision: 0,
+        }, &TunnelAnswer {
+            tunnel_id: 1, endpoint: Some(endpoint.into()), decline_type: None, refresh: None,
+        }).unwrap())
+    };
+    let dispatch = |conn: &mut diesel::SqliteConnection, request| {
+        control_response(conn, &peer, "", &controller, "test", request)
+    };
+    let (response, snapshots) = dispatch(&mut conn, request(&client, 1, "[2001:db8::1]:1234"));
+    assert!(matches!(response, ControlResponse::Accepted));
+    assert_eq!(snapshots.iter().map(|s| (s.node_id, s.revision)).collect::<Vec<_>>(), [(1, 1), (2, 1)]);
+
+    for (id, endpoint) in [
+        (1, "[2001:db8::1]:1234"),
+        (2, "[2001:0db8:0:0:0:0:0:1]:1234"),
+    ] {
+        let (response, snapshots) = dispatch(&mut conn, request(&client, id, endpoint));
+        assert!(matches!(response, ControlResponse::Accepted));
+        assert!(snapshots.is_empty());
+    }
+    let (response, snapshots) = dispatch(&mut conn, request(&controller, 3, "[2001:db8::1]:1234"));
+    assert!(matches!(response, ControlResponse::Rejected(reason) if reason == "invalid envelope signature"));
+    assert!(snapshots.is_empty());
+    let (response, snapshots) = dispatch(&mut conn, request(&client, 2, "[2001:db8::1]:4321"));
+    assert!(matches!(response, ControlResponse::Rejected(reason) if reason == "request ID reused with different answer"));
+    assert!(snapshots.is_empty());
+
+    let (response, snapshots) = dispatch(&mut conn, request(&client, 4, "[2001:db8::1]:4321"));
+    assert!(matches!(response, ControlResponse::Accepted));
+    assert_eq!(snapshots.iter().map(|s| (s.node_id, s.revision)).collect::<Vec<_>>(), [(1, 2), (2, 2)]);
+    assert_eq!(snapshots[1].tunnels[0].remote_endpoint.as_deref(), Some("[2001:db8::1]:4321"));
+    crate::db::set_feature_support(&mut conn, 2, FeatureSupport::default()).unwrap();
+    let (response, snapshots) = dispatch(&mut conn, request(&client, 4, "[2001:db8::1]:4321"));
+    assert!(matches!(response, ControlResponse::Accepted));
+    assert!(snapshots.is_empty());
+    let (response, snapshots) = dispatch(&mut conn, request(&client, 5, "[2001:db8::1]:4321"));
+    assert!(matches!(response, ControlResponse::Rejected(reason) if reason == "node 2 lacks required feature"));
+    assert!(snapshots.is_empty());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn browser_enrollment_bundle_uses_live_invite_without_consuming_it() {
     use diesel::connection::SimpleConnection;
@@ -304,7 +480,7 @@ async fn browser_enrollment_bundle_uses_live_invite_without_consuming_it() {
     let key = identity::Keypair::generate_ed25519();
     let public = key.public();
     let psk = format!("/key/swarm/psk/1.0.0/\n/base16/\n{}", "01".repeat(32));
-    let (jobs, work) = tokio::sync::mpsc::channel(4);
+    let (jobs, work) = database_channel(4);
     let (completed, _results) = tokio::sync::mpsc::channel(1);
     let worker_psk = psk.clone();
     let worker = tokio::task::spawn_blocking(move || {

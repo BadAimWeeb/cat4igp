@@ -45,6 +45,7 @@ use libp2p::{
     tcp, yamux,
 };
 use std::env;
+use std::{collections::VecDeque, sync::{Arc, Mutex}, time::Instant};
 
 fn refresh_snapshot_supported(snapshot: &cat4igp_shared::control::TopologySnapshot, features: cat4igp_shared::control::FeatureSupport) -> bool {
     use cat4igp_shared::control::{OpenvpnTransport, RefreshMode};
@@ -59,7 +60,135 @@ fn refresh_snapshot_supported(snapshot: &cat4igp_shared::control::TopologySnapsh
 const CONTROL_PROTOCOL: &str = "/cat4igp/control/1";
 
 const DATABASE_QUEUE_CAPACITY: usize = 32;
-pub(crate) type DatabaseSender = tokio::sync::mpsc::Sender<DatabaseJob>;
+#[derive(Clone)]
+pub(crate) struct DatabaseSender {
+    sender: tokio::sync::mpsc::Sender<DatabaseJob>,
+    queue: Arc<Mutex<DatabaseQueue>>,
+}
+
+struct DatabaseReceiver {
+    receiver: tokio::sync::mpsc::Receiver<DatabaseJob>,
+    queue: Arc<Mutex<DatabaseQueue>>,
+}
+
+#[derive(Default)]
+struct DatabaseQueue {
+    pending: VecDeque<Instant>,
+    active: Option<Instant>,
+    accepted: u64,
+    finished: u64,
+    rejected_full: u64,
+    rejected_closed: u64,
+    max_queue_wait_ms: u128,
+}
+
+#[derive(serde::Serialize)]
+struct DatabaseQueueSnapshot {
+    queue_depth: usize,
+    queue_capacity: usize,
+    oldest_queued_ms: Option<u128>,
+    active_job_ms: Option<u128>,
+    jobs_accepted: u64,
+    jobs_finished: u64,
+    rejected_full: u64,
+    rejected_closed: u64,
+    max_queue_wait_ms: u128,
+}
+
+fn database_channel(capacity: usize) -> (DatabaseSender, DatabaseReceiver) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
+    let queue = Arc::new(Mutex::new(DatabaseQueue {
+        pending: VecDeque::with_capacity(capacity),
+        ..DatabaseQueue::default()
+    }));
+    (DatabaseSender { sender, queue: queue.clone() }, DatabaseReceiver { receiver, queue })
+}
+
+impl DatabaseSender {
+    fn try_send(&self, job: DatabaseJob) -> Result<(), tokio::sync::mpsc::error::TrySendError<DatabaseJob>> {
+        use tokio::sync::mpsc::error::TrySendError;
+
+        // Serialize admission and the worker's dequeue accounting. A job remains
+        // waiting until the worker starts it, even if recv freed its channel slot.
+        let mut queue = self.queue.lock().unwrap();
+        if self.sender.is_closed() {
+            queue.rejected_closed += 1;
+            return Err(TrySendError::Closed(job));
+        }
+        if queue.pending.len() == self.sender.max_capacity() {
+            queue.rejected_full += 1;
+            return Err(TrySendError::Full(job));
+        }
+        let now = Instant::now();
+        match self.sender.try_send(job) {
+            Ok(()) => {
+                queue.pending.push_back(now);
+                queue.accepted += 1;
+                Ok(())
+            }
+            Err(error) => {
+                match &error {
+                    TrySendError::Full(_) => queue.rejected_full += 1,
+                    TrySendError::Closed(_) => queue.rejected_closed += 1,
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn snapshot(&self) -> DatabaseQueueSnapshot {
+        let queue = self.queue.lock().unwrap();
+        let now = Instant::now();
+        let closed = self.sender.is_closed();
+        DatabaseQueueSnapshot {
+            queue_depth: if closed { 0 } else { queue.pending.len() },
+            queue_capacity: self.sender.max_capacity(),
+            oldest_queued_ms: if closed { None } else { queue.pending.front().map(|at| now.duration_since(*at).as_millis()) },
+            active_job_ms: queue.active.map(|at| now.duration_since(at).as_millis()),
+            jobs_accepted: queue.accepted,
+            jobs_finished: queue.finished,
+            rejected_full: queue.rejected_full,
+            rejected_closed: queue.rejected_closed,
+            max_queue_wait_ms: queue.max_queue_wait_ms,
+        }
+    }
+}
+
+struct ActiveDatabaseJob<'a>(&'a Mutex<DatabaseQueue>);
+
+impl Drop for ActiveDatabaseJob<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.0.lock().unwrap();
+        queue.active = None;
+        if !std::thread::panicking() {
+            queue.finished += 1;
+        }
+    }
+}
+
+impl DatabaseReceiver {
+    fn start_job(&self) -> ActiveDatabaseJob<'_> {
+        let mut queue = self.queue.lock().unwrap();
+        let enqueued = queue.pending.pop_front().expect("untracked database job");
+        let now = Instant::now();
+        queue.max_queue_wait_ms = queue.max_queue_wait_ms.max(now.duration_since(enqueued).as_millis());
+        queue.active = Some(now);
+        ActiveDatabaseJob(&self.queue)
+    }
+
+    fn blocking_recv(&mut self) -> Option<(DatabaseJob, ActiveDatabaseJob<'_>)> {
+        let job = self.receiver.blocking_recv()?;
+        Some((job, self.start_job()))
+    }
+
+    #[cfg(test)]
+    async fn recv(&mut self) -> Option<DatabaseJob> {
+        let job = self.receiver.recv().await?;
+        drop(self.start_job());
+        Some(job)
+    }
+}
+
 pub(crate) enum DatabaseJob {
     Admin {
         operation: admin::Operation,
@@ -83,6 +212,7 @@ pub(crate) enum DatabaseJob {
         endpoints: Vec<String>,
         reply: tokio::sync::oneshot::Sender<Result<cat4igp_shared::control::EnrollmentBundle, EnrollmentBundleError>>,
     },
+    Readiness(tokio::sync::watch::Sender<Option<bool>>),
 }
 
 pub(crate) enum EnrollmentBundleError {
@@ -166,7 +296,7 @@ fn control_response(
                 );
             }
         };
-        let controller_encryption_key = match control_encryption_public_key() {
+        let controller_encryption_key = match control_encryption_public_key(conn) {
             Ok(key) => key,
             Err(error) => {
                 return (
@@ -325,7 +455,7 @@ fn control_response(
             (response, Vec::new())
         }
         cat4igp_shared::control::ControlRequest::TunnelAnswerEnvelope(envelope) => {
-            let answer = match control_encryption_private_key().and_then(|private_key| {
+            let answer = match control_encryption_private_key(conn).and_then(|private_key| {
                 cat4igp_shared::control::open_tunnel_answer(
                     &identity.signing_key,
                     &private_key,
@@ -344,11 +474,6 @@ fn control_response(
                     );
                 }
             };
-            if answer.endpoint.is_some() {
-                if let Err(error) = crate::db::validate_answer_features(conn, identity.node_id, answer.tunnel_id) {
-                    return (cat4igp_shared::control::ControlResponse::Rejected(error), Vec::new());
-                }
-            }
             let command = crate::db::AnswerCommand {
                 node_id: identity.node_id,
                 request_id: envelope.meta.message_id,
@@ -356,32 +481,20 @@ fn control_response(
                 applied_at: chrono::Utc::now().naive_utc(),
             };
             match crate::db::apply_answer(conn, &command) {
-                Ok(result) if result == "accepted" => {
-                    match crate::db::tunnel_peer_node_ids(conn, command.answer.tunnel_id) {
-                        Ok((peer1, peer2)) => {
-                            let snapshots = [peer1, peer2]
-                                .into_iter()
-                                .filter_map(|node_id| {
-                                    let revision =
-                                        crate::db::control_identity_for_node(conn, node_id)
-                                            .ok()?
-                                            .topology_revision;
-                                    crate::db::topology_snapshot(conn, node_id, revision).ok()
-                                })
-                                .collect();
-                            (
-                                cat4igp_shared::control::ControlResponse::Accepted,
-                                snapshots,
-                            )
-                        }
-                        Err(error) => (
-                            cat4igp_shared::control::ControlResponse::Rejected(error.to_string()),
-                            Vec::new(),
-                        ),
-                    }
+                Ok(crate::db::AnswerOutcome::Accepted(recipients)) => {
+                    let snapshots = recipients
+                        .into_iter()
+                        .flat_map(|(a, b)| [Some(a), (a != b).then_some(b)])
+                        .flatten()
+                        .filter_map(|node_id| {
+                            let revision = crate::db::control_identity_for_node(conn, node_id).ok()?.topology_revision;
+                            crate::db::topology_snapshot(conn, node_id, revision).ok()
+                        })
+                        .collect();
+                    (cat4igp_shared::control::ControlResponse::Accepted, snapshots)
                 }
-                Ok(result) => (
-                    cat4igp_shared::control::ControlResponse::Rejected(result),
+                Ok(crate::db::AnswerOutcome::Rejected(reason)) => (
+                    cat4igp_shared::control::ControlResponse::Rejected(reason),
                     Vec::new(),
                 ),
                 Err(error) => panic!("answer application storage failure: {error}"),
@@ -441,8 +554,8 @@ fn control_network_id() -> Result<String, String> {
     }
 }
 
-fn control_encryption_public_key() -> Result<String, String> {
-    let private = control_encryption_private_key()?;
+fn control_encryption_public_key(conn: &mut diesel::SqliteConnection) -> Result<String, String> {
+    let private = control_encryption_private_key(conn)?;
     let private: [u8; 32] = hex_decode(&private)?
         .try_into()
         .map_err(|_| "stored controller encryption identity is invalid")?;
@@ -451,19 +564,15 @@ fn control_encryption_public_key() -> Result<String, String> {
     ))
 }
 
-fn control_encryption_private_key() -> Result<String, String> {
-    let mut conn = crate::db::establish_connection();
-    Ok(
-        match crate::db::get_setting(&mut conn, "control_encryption_private_key") {
-            Ok(encoded) => encoded,
-            Err(error) => return Err(error.to_string()),
-        },
-    )
+fn control_encryption_private_key(conn: &mut diesel::SqliteConnection) -> Result<String, String> {
+    crate::db::get_setting(conn, "control_encryption_private_key").map_err(|error| error.to_string())
 }
 
 async fn run_control_plane(
     jobs: DatabaseSender,
-    work: tokio::sync::mpsc::Receiver<DatabaseJob>,
+    work: DatabaseReceiver,
+    conn: diesel::SqliteConnection,
+    control_listening: tokio::sync::watch::Sender<bool>,
     inventory_events: tokio::sync::watch::Sender<()>,
     advertised_endpoints: tokio::sync::watch::Sender<Vec<String>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -498,13 +607,14 @@ async fn run_control_plane(
             gossipsub: gossipsub(&keypair)?,
         },
         keypair.public().to_peer_id(),
-        SwarmConfig::with_tokio_executor(),
+        SwarmConfig::with_tokio_executor().with_idle_connection_timeout(std::time::Duration::from_secs(60)),
     );
     swarm.listen_on(listen_address.parse()?)?;
     let (endpoints, addresses) = announcements.initial();
     for address in addresses { swarm.add_external_address(address.clone()); }
     advertised_endpoints.send_replace(endpoints.to_vec());
     let endpoint_events = inventory_events.clone();
+    let mut listen_addresses = std::collections::HashSet::new();
 
     // Bound the serialized local SQL queue to 32 waiting, 1 active and 32 completed jobs.
     let (completed, mut results) = tokio::sync::mpsc::channel(DATABASE_QUEUE_CAPACITY);
@@ -512,7 +622,7 @@ async fn run_control_plane(
     let worker_network = network_id.clone();
     let mut worker = tokio::task::spawn_blocking(move || {
         database_worker(
-            crate::db::establish_connection(),
+            conn,
             work,
             completed,
             worker_key,
@@ -538,6 +648,8 @@ async fn run_control_plane(
         event = swarm.select_next_some() => match event {
             libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
                 eprintln!("[control] listening on {address}");
+                listen_addresses.insert(address.clone());
+                control_listening.send_replace(true);
                 if let Some(endpoints) = announcements.update_listener(&address, true) {
                     swarm.add_external_address(address);
                     advertised_endpoints.send_replace(endpoints);
@@ -545,11 +657,18 @@ async fn run_control_plane(
                 }
             }
             libp2p::swarm::SwarmEvent::ExpiredListenAddr { address, .. } => {
+                listen_addresses.remove(&address);
+                control_listening.send_replace(!listen_addresses.is_empty());
                 if let Some(endpoints) = announcements.update_listener(&address, false) {
                     swarm.remove_external_address(&address);
                     advertised_endpoints.send_replace(endpoints);
                     endpoint_events.send_replace(());
                 }
+            }
+            libp2p::swarm::SwarmEvent::ListenerClosed { .. } => {
+                // There is only one configured listener.
+                listen_addresses.clear();
+                control_listening.send_replace(false);
             }
             libp2p::swarm::SwarmEvent::Behaviour(ControlBehaviourEvent::RequestResponse(
                 request_response::Event::Message {
@@ -563,10 +682,9 @@ async fn run_control_plane(
             )) => {
                 // Never await queue capacity here: network polling must continue during DB work.
                 if let Err(error) = jobs.try_send(DatabaseJob::Control(peer, request, channel)) {
-                    let DatabaseJob::Control(peer, _, channel) = error.into_inner() else { unreachable!() };
+                    let DatabaseJob::Control(_, _, channel) = error.into_inner() else { unreachable!() };
                     let _ = swarm.behaviour_mut().request_response.send_response(channel,
                         cat4igp_shared::control::ControlResponse::Rejected("control service busy; retry the same request".into()));
-                    eprintln!("[control] submission queue unavailable for {peer}");
                 }
             }
             _ => {}
@@ -583,15 +701,24 @@ fn inventory_change_count(conn: &mut diesel::SqliteConnection) -> i64 {
 
 fn database_worker(
     mut conn: diesel::SqliteConnection,
-    mut work: tokio::sync::mpsc::Receiver<DatabaseJob>,
+    mut work: DatabaseReceiver,
     completed: tokio::sync::mpsc::Sender<ControlCompletion>,
     worker_key: identity::Keypair,
     worker_network: String,
     private_network_key: String,
     inventory_events: tokio::sync::watch::Sender<()>,
 ) -> diesel::SqliteConnection {
-    while let Some(job) = work.blocking_recv() {
+    while let Some((job, active)) = work.blocking_recv() {
         let (peer, request, channel) = match job {
+            DatabaseJob::Readiness(reply) => {
+                use diesel::prelude::*;
+                use crate::schema::node_control_identities::dsl::*;
+                // Access real controller state, not a constant expression or a second connection.
+                let readable = node_control_identities.select(node_id).first::<i32>(&mut conn).optional().is_ok();
+                drop(active);
+                reply.send_replace(Some(readable));
+                continue;
+            }
             DatabaseJob::Admin { operation, reply } => {
                 let changes_inventory = matches!(operation, admin::Operation::Mutate(_) | admin::Operation::RevokeSession(_));
                 let result = match operation {
@@ -749,20 +876,20 @@ async fn main() -> Result<(), String> {
     db::configure_connection(&mut conn).map_err(|e| format!("Cannot configure database: {e}"))?;
     db::migrate(&mut conn, apply).map_err(|e| format!("Database migration failed: {e}"))?;
     wireguard_ipv4::backfill(&mut conn).map_err(|e| format!("WireGuard address backfill failed: {e}"))?;
-    drop(conn);
     if manual {
         return Ok(());
     }
-    let (jobs, work) = tokio::sync::mpsc::channel(DATABASE_QUEUE_CAPACITY);
+    let (jobs, work) = database_channel(DATABASE_QUEUE_CAPACITY);
+    let (control_listening, listening) = tokio::sync::watch::channel(false);
     let (changes, inventory_events) = tokio::sync::watch::channel(());
     let (advertised_endpoints, enrollment_endpoints) = tokio::sync::watch::channel(Vec::new());
     let control_jobs = jobs.clone();
     let mut control = tokio::spawn(async move {
-        run_control_plane(control_jobs, work, changes, advertised_endpoints)
+        run_control_plane(control_jobs, work, conn, control_listening, changes, advertised_endpoints)
             .await
             .map_err(|e| e.to_string())
     });
-    let app = match router::make_router(jobs.clone(), inventory_events, enrollment_endpoints).await {
+    let app = match router::make_router(jobs, listening, inventory_events, enrollment_endpoints).await {
         Ok(app) => app,
         Err(error) => {
             control.abort();
