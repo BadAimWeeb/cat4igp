@@ -278,7 +278,7 @@ fn openvpn_metadata_is_scoped_and_revoked() {
     assert!(apply(&mut conn, &command("unsupported", create.clone())).unwrap().is_err());
     for (peer, pin) in peers.iter().zip(pins) {
         let (response, pushes) = report(&mut conn, peer, pin);
-        assert!(matches!(response, ControlResponse::Features(features) if features.openvpn == Some(OpenvpnSupport::Controller)));
+        assert!(matches!(response, ControlResponse::Features(reply) if reply.features.openvpn == Some(OpenvpnSupport::Controller)));
         assert!(pushes.is_empty());
     }
     assert_eq!(crate::db::client_report(&mut conn, 1).unwrap().unwrap().client_version.as_deref(), Some("0.2.1"));

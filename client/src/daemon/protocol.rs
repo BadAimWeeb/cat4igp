@@ -9,8 +9,12 @@ use std::path::Path;
 pub enum DaemonRequest {
     /// Get daemon status
     Status,
+    /// Export only allowlisted, redacted health fields.
+    Diagnostics,
     /// Trusted operator bundle; never include contents in diagnostics.
     RegisterBundle { bundle: String },
+    /// Retry the saved pending identity without fetching another bundle.
+    ResumeEnrollment,
     /// Restart the daemon
     Restart,
     /// Shutdown the daemon
@@ -39,7 +43,19 @@ pub enum DaemonResponse {
         /// Seconds since the last verified, non-rollback controller snapshot pull.
         #[serde(default)]
         controller_snapshot_age_seconds: Option<u64>,
+        #[serde(default)]
+        enrolled: Option<bool>,
+        #[serde(default)]
+        tunnel_progress: Option<super::tunnel_progress::TunnelProgressReport>,
         message: Option<String>,
+    },
+    Diagnostics {
+        schema_version: u8,
+        client_version: String,
+        controller_version: Option<String>,
+        enrolled: bool,
+        controller_snapshot_age_seconds: Option<u64>,
+        tunnel_progress: Option<super::tunnel_progress::RedactedTunnelProgress>,
     },
     /// Server configuration details
     ServerConfig {

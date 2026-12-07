@@ -23,11 +23,13 @@ mod openvpn_stun;
 mod refresh;
 mod topology_cache;
 mod daemon_memory;
+pub(crate) mod tunnel_progress;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use daemon_memory::l2tp_v2_policy;
 pub mod protocol;
 
 use protocol::{DaemonRequest, DaemonResponse, SharedSecret};
+use tunnel_progress::{ProgressReason, TunnelProgressTracker};
 
 /// Daemon state and management
 pub struct Daemon {
@@ -43,6 +45,8 @@ pub struct Daemon {
     control_plane: Arc<std::sync::Mutex<Option<control::ControlPlane>>>,
     refresh_state: Arc<Mutex<refresh::Store>>,
     last_controller_snapshot: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    tunnel_progress: Arc<std::sync::Mutex<TunnelProgressTracker>>,
+    controller_version: Arc<std::sync::Mutex<Option<String>>>,
     server_features: Arc<std::sync::RwLock<Option<cat4igp_shared::control::FeatureSupport>>>,
     tasks: Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>,
     stopping: Arc<tokio::sync::Notify>,
@@ -141,7 +145,7 @@ impl Daemon {
             }
         };
         #[cfg(target_os = "linux")]
-        if let Some(openvpn) = config.openvpn.as_ref().filter(|openvpn| openvpn.certificate.is_none()) {
+        if let Some(openvpn) = config.openvpn.as_ref().filter(|openvpn| openvpn.enabled && openvpn.certificate.is_none()) {
             if let Err(error) = crate::tunnel::openvpn::identity::provision(openvpn, &config.data_dir) {
                 eprintln!("[daemon] cannot provision OpenVPN identity: {error}");
             }
@@ -177,6 +181,8 @@ impl Daemon {
             control_wake: Arc::new(tokio::sync::Notify::new()),
             control_plane: Arc::new(std::sync::Mutex::new(None)),
             last_controller_snapshot: Arc::new(std::sync::Mutex::new(None)),
+            tunnel_progress: Arc::new(std::sync::Mutex::new(TunnelProgressTracker::default())),
+            controller_version: Arc::new(std::sync::Mutex::new(None)),
             refresh_state: Arc::new(Mutex::new(refresh_state)),
             server_features: Arc::new(std::sync::RwLock::new(None)),
             tasks: Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new())),
@@ -196,10 +202,12 @@ impl Daemon {
 
         match req {
             DaemonRequest::Status => self.handle_status().await,
+            DaemonRequest::Diagnostics => self.handle_diagnostics().await,
             DaemonRequest::RegisterBundle { bundle } => match ServerConfig::from_bundle(&bundle) {
-                Ok(config) => self.register_config(config).await,
+                Ok(config) => self.register_config(Some(config)).await,
                 Err(error) => DaemonResponse::Error(error),
             },
+            DaemonRequest::ResumeEnrollment => self.register_config(None).await,
             DaemonRequest::Restart => self.handle_restart().await,
             DaemonRequest::Shutdown => self.handle_shutdown().await,
             DaemonRequest::GetConfig => self.handle_get_config().await,
@@ -214,40 +222,74 @@ impl Daemon {
     }
 
     async fn handle_status(&self) -> DaemonResponse {
-        let (server_configured, node_key_present) = {
+        let (server_configured, node_key_present, enrolled) = {
             let server_config = self.server_config.lock().await;
             let server_configured = server_config.is_some();
             let node_key_present = server_config
                 .as_ref()
                 .is_some_and(|s| s.controller_peer_id.is_some());
-            (server_configured, node_key_present)
+            (server_configured, node_key_present, server_config.as_ref().is_some_and(|s| s.control_node_id.is_some()))
         };
         let poll_error = self.memory.get_last_poll_error().await;
 
+        let snapshot_age = self.last_controller_snapshot.lock().unwrap().map(|at| at.elapsed().as_secs());
+        let progress = self.tunnel_progress.lock().unwrap();
         DaemonResponse::Status {
             running: true,
             server_configured,
             node_key_present,
-            controller_snapshot_age_seconds: self.last_controller_snapshot.lock().unwrap().map(|at| at.elapsed().as_secs()),
+            controller_snapshot_age_seconds: snapshot_age,
+            enrolled: Some(enrolled),
+            tunnel_progress: progress.has_snapshot().then(|| progress.report(chrono::Utc::now().timestamp_millis())),
             message: poll_error,
         }
     }
 
+    async fn handle_diagnostics(&self) -> DaemonResponse {
+        let enrolled = self.server_config.lock().await.as_ref().is_some_and(|s| s.control_node_id.is_some());
+        let snapshot_age = self.last_controller_snapshot.lock().unwrap().map(|at| at.elapsed().as_secs());
+        let progress = self.tunnel_progress.lock().unwrap();
+        DaemonResponse::Diagnostics {
+            schema_version: 1,
+            client_version: env!("CARGO_PKG_VERSION").into(),
+            controller_version: self.controller_version.lock().unwrap().clone(),
+            enrolled,
+            controller_snapshot_age_seconds: snapshot_age,
+            tunnel_progress: progress.has_snapshot().then(|| progress.report(chrono::Utc::now().timestamp_millis()).redacted()),
+        }
+    }
 
-    async fn register_config(&self, mut config: ServerConfig) -> DaemonResponse {
+    fn observe_tunnel_answer(&self, tunnel_id: i32, reason: ProgressReason) {
+        self.tunnel_progress.lock().unwrap().observe_local_reason(tunnel_id, Some(reason), chrono::Utc::now().timestamp_millis());
+    }
+
+    fn observe_tunnel_snapshot(&self, snapshot: &TopologySnapshot) {
+        self.tunnel_progress.lock().unwrap().observe_snapshot(&snapshot.tunnels, chrono::Utc::now().timestamp_millis());
+    }
+
+    fn observe_handshakes(&self, stats: &[cat4igp_shared::control::WireguardStats]) {
+        self.tunnel_progress.lock().unwrap().observe_handshakes(stats, chrono::Utc::now().timestamp_millis());
+    }
+
+
+    async fn register_config(&self, incoming: Option<ServerConfig>) -> DaemonResponse {
         let _registration = self.control_sync.lock().await;
-        if self
-            .server_config
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|config| config.control_node_id.is_some())
-        {
+        let pending = self.server_config.lock().await.clone();
+        if pending.as_ref().is_some_and(|config| config.control_node_id.is_some()) {
             return DaemonResponse::Error(
                 "Server already configured; refusing to overwrite enrollment".into(),
             );
         }
-        if let Some(pending) = self.server_config.lock().await.as_ref() {
+        let mut config = if let Some(config) = incoming {
+            config
+        } else if let Some(config) = pending.as_ref().filter(|config| !config.invite_code.is_empty()
+            && config.controller_peer_id.is_some() && config.controller_signing_key.is_some()
+            && config.control_private_network_key.is_some() && !config.control_bootstrap_addresses.is_empty()) {
+            return self.finish_registration(config.clone()).await;
+        } else {
+            return DaemonResponse::Error("No resumable enrollment; supply a new bundle or link".into());
+        };
+        if let Some(pending) = pending.as_ref() {
             let original_seeds = if pending.enrollment_bootstrap_addresses.is_empty() {
                 &pending.control_bootstrap_addresses
             } else {
@@ -280,6 +322,12 @@ impl Daemon {
                 );
             }
         }
+
+        self.finish_registration(config).await
+    }
+
+    // Caller holds control_sync across pending-state selection and commit.
+    async fn finish_registration(&self, mut config: ServerConfig) -> DaemonResponse {
 
         if let Err(e) = config.ensure_wireguard_keypair() {
             return DaemonResponse::Error(format!("Failed to generate WireGuard keypair: {}", e));
@@ -752,6 +800,8 @@ impl Daemon {
             control_wake: Arc::clone(&self.control_wake),
             control_plane: Arc::clone(&self.control_plane),
             last_controller_snapshot: Arc::clone(&self.last_controller_snapshot),
+            tunnel_progress: Arc::clone(&self.tunnel_progress),
+            controller_version: Arc::clone(&self.controller_version),
             server_features: Arc::clone(&self.server_features),
             refresh_state: Arc::clone(&self.refresh_state),
             tasks: Arc::clone(&self.tasks),
@@ -940,6 +990,7 @@ impl Daemon {
             .to_owned();
         self.cache_topology(&mut config, &snapshot).await?;
         self.restore_refresh_active(&snapshot).await?;
+        self.observe_tunnel_snapshot(&snapshot);
         if let Err(error) = self.answer_pending_tunnels(&mut config, &snapshot).await {
             eprintln!("[daemon] topology answer failed: {error}");
         }
@@ -948,6 +999,7 @@ impl Daemon {
             .apply_topology_snapshot(snapshot.clone(), &private_key)
             .await?;
         self.reconcile_refresh(&mut config, &snapshot).await?;
+        self.observe_handshakes(&self.memory.live_wireguard_stats().await);
         self.report_connectivity().await;
         self.cache_topology(&mut config, &snapshot).await?;
         if self.memory.disconnected_tunnel_ids().await.is_empty() {
@@ -993,7 +1045,10 @@ impl Daemon {
             openvpn_listener_ports,
         };
         let features = match plane.request(ControlRequest::Features(report)).await? {
-            ControlResponse::Features(features) => features,
+            ControlResponse::Features(reply) => {
+                *self.controller_version.lock().unwrap() = reply.controller_version().map(str::to_owned);
+                reply.features
+            },
             ControlResponse::Rejected(error) => return Err(error),
             _ => return Err("controller does not advertise feature support".into()),
         };
@@ -1046,6 +1101,7 @@ impl Daemon {
                     .to_owned();
                 self.cache_topology(&mut config, &snapshot).await?;
                 self.restore_refresh_active(&snapshot).await?;
+                self.observe_tunnel_snapshot(&snapshot);
                 *self.last_controller_snapshot.lock().unwrap() = Some(std::time::Instant::now());
                 if let Err(error) = self.answer_pending_tunnels(&mut config, &snapshot).await {
                     eprintln!("[daemon] topology answer failed: {error}");
@@ -1058,6 +1114,7 @@ impl Daemon {
                 self.report_connectivity().await;
                 if features.wireguard_stats {
                     let stats = self.memory.live_wireguard_stats().await;
+                    self.observe_handshakes(&stats);
                     for batch in stats.chunks(cat4igp_shared::control::WIREGUARD_STATS_BATCH) {
                         if !matches!(plane.request(ControlRequest::WireguardStats(batch.to_vec())).await, Ok(ControlResponse::Accepted)) {
                             break;
@@ -1089,6 +1146,7 @@ impl Daemon {
             if tunnel.refresh_mode == cat4igp_shared::control::RefreshMode::DualLink && matches!(tunnel.local_answered, WireguardAnswered::Answered) { continue; }
             let required = cat4igp_shared::control::FeatureSupport { wireguard: true, fec: tunnel.fec, faketcp: tunnel.faketcp, refresh_proxy: tunnel.refresh_mode == cat4igp_shared::control::RefreshMode::Proxy, refresh_dual_link: tunnel.refresh_mode == cat4igp_shared::control::RefreshMode::DualLink, ..Default::default() };
             if !self.feature_support().supports(required) || !self.server_features.read().unwrap().is_some_and(|features| features.supports(required)) {
+                self.observe_tunnel_answer(tunnel.tunnel_id, ProgressReason::UnsupportedFeatures);
                 eprintln!("[daemon] tunnel {} requires unsupported or unknown features", tunnel.tunnel_id);
                 continue;
             }
@@ -1129,6 +1187,7 @@ impl Daemon {
                         (Some(endpoint), None)
                     }
                     Err(error) => {
+                        self.observe_tunnel_answer(tunnel.tunnel_id, ProgressReason::EndpointUnavailable);
                         eprintln!(
                             "[daemon] tunnel {} cannot advertise endpoint: {error}",
                             tunnel.tunnel_id
@@ -1174,20 +1233,26 @@ impl Daemon {
                     )
                     .map_err(str::to_string)?,
                 ))
-                .await?;
+                .await.map_err(|error| {
+                    self.observe_tunnel_answer(tunnel.tunnel_id, ProgressReason::AnswerUnconfirmed);
+                    error
+                })?;
             match response {
                 ControlResponse::Accepted => {
                     if let Some(endpoint) = answer.endpoint {
+                        self.observe_tunnel_answer(tunnel.tunnel_id, ProgressReason::AnswerAccepted);
                         self.memory
                             .remember_endpoint(tunnel.tunnel_id, endpoint)
                             .await;
                     }
                 }
                 ControlResponse::Rejected(error) => {
+                    self.observe_tunnel_answer(tunnel.tunnel_id, ProgressReason::AnswerRejected);
                     eprintln!("[daemon] tunnel {} answer rejected: {error}", tunnel.tunnel_id);
                     continue;
                 }
                 _ => {
+                    self.observe_tunnel_answer(tunnel.tunnel_id, ProgressReason::AnswerUnconfirmed);
                     return Err(format!(
                         "unexpected answer response for tunnel {}",
                         tunnel.tunnel_id

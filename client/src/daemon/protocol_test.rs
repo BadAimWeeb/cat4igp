@@ -36,6 +36,8 @@ fn status_age_round_trips_and_old_daemons_are_unknown() {
         server_configured: true,
         node_key_present: true,
         controller_snapshot_age_seconds: Some(42),
+        enrolled: Some(true),
+        tunnel_progress: None,
         message: None,
     };
     let encoded = serde_json::to_string(&response).unwrap();

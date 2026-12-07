@@ -1,3 +1,5 @@
+mod enrollment_link;
+
 use std::{collections::BTreeMap, net::{IpAddr, SocketAddr}, sync::Arc, time::{Duration, Instant}};
 
 use crate::schema::{
@@ -963,12 +965,15 @@ pub(crate) fn read(
             let tunnels = wireguard_tunnels::table.select((wireguard_tunnels::id,
                 wireguard_tunnels::node_id_peer1, wireguard_tunnels::node_id_peer2,
                 wireguard_tunnels::endpoint_peer1, wireguard_tunnels::endpoint_peer2,
+                wireguard_tunnels::peer1_answered, wireguard_tunnels::peer2_answered,
                 wireguard_tunnels::endpoint_ipv6, wireguard_tunnels::mtu))
-                .load::<(i32, i32, i32, Option<String>, Option<String>, bool, i32)>(conn)?.into_iter()
-                .map(|(id, node_id_peer1, node_id_peer2, endpoint_peer1, endpoint_peer2, ipv6, mtu)| {
+                .load::<(i32, i32, i32, Option<String>, Option<String>, i16, i16, bool, i32)>(conn)?.into_iter()
+                .map(|(id, node_id_peer1, node_id_peer2, endpoint_peer1, endpoint_peer2, peer1_answered, peer2_answered, ipv6, mtu)| {
                     let refresh_mode = crate::refresh::load(conn, id)?.mode;
                     let mut row = serde_json::json!({"id":id,"node_id_peer1":node_id_peer1,"node_id_peer2":node_id_peer2,
                         "endpoint_peer1":endpoint_peer1,"endpoint_peer2":endpoint_peer2,"ipv6":ipv6,"mtu":mtu,
+                        "peer1_answered":cat4igp_shared::custom_type::WireguardAnswered::from(peer1_answered),
+                        "peer2_answered":cat4igp_shared::custom_type::WireguardAnswered::from(peer2_answered),
                         "refresh_mode":refresh_mode,"intents":intents.remove(&id).unwrap_or_default()});
                     if let Some([a,b]) = crate::wireguard_ipv4::load(conn, id)? {
                         row["address_peer1"] = serde_json::json!(a);
@@ -1271,6 +1276,7 @@ struct Web {
     attempts: Arc<std::sync::Mutex<LoginAttempts>>,
     inventory_events: tokio::sync::watch::Receiver<()>,
     inventory_subscribers: Arc<tokio::sync::Semaphore>,
+    enrollment_links: Arc<std::sync::Mutex<enrollment_link::Store>>,
 }
 
 // A trusted proxy must replace (not append to) X-Real-IP with the actual client IP.
@@ -1403,11 +1409,22 @@ fn trusted_origin(configured: &str, headers: &HeaderMap) -> bool {
             == uri.authority().map(|authority| authority.as_str())
 }
 
-async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Response {
-    if !matches!(
-        *request.method(),
-        axum::http::Method::GET | axum::http::Method::HEAD
-    ) && !trusted_origin(&web.keys.origin, request.headers()) {
+async fn guard(State(web): State<Web>, request: Request, next: Next) -> Response {
+    let mut response = guard_request(web, request, next).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn guard_request(web: Web, mut request: Request, next: Next) -> Response {
+    let redeem = request.method() == axum::http::Method::POST
+        && request.uri().path() == enrollment_link::REDEEM_PATH;
+    if !redeem
+        && !matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
+        && !trusted_origin(&web.keys.origin, request.headers())
+    {
         return failure(StatusCode::FORBIDDEN, "untrusted origin");
     }
     if request.method() == axum::http::Method::POST
@@ -1424,7 +1441,7 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
             "application/json required",
         );
     }
-    if request.uri().path() != "/login" {
+    if !redeem && request.uri().path() != "/login" {
         let Some(claims) = cookie(request.headers()).and_then(|token| session_claims(&web.keys, token, chrono::Utc::now().timestamp() as u64)) else {
             return failure(StatusCode::UNAUTHORIZED, "unauthorized");
         };
@@ -1437,12 +1454,7 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
             request.extensions_mut().insert(Arc::new(claims));
         }
     }
-    let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
+    next.run(request).await
 }
 
 fn failure(status: StatusCode, message: &str) -> Response {
@@ -1619,6 +1631,35 @@ async fn invite(
         .into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentBundleRequest {
+    invitation_code: String,
+    endpoints: Vec<String>,
+}
+
+async fn enrollment_bundle(
+    State(web): State<Web>,
+    Json(EnrollmentBundleRequest { invitation_code, endpoints }): Json<EnrollmentBundleRequest>,
+) -> Response {
+    use crate::EnrollmentBundleError;
+
+    if !crate::enrollment_bundle::valid_invitation_code(&invitation_code) {
+        return failure(StatusCode::BAD_REQUEST, "provide one invitation code (1–256 bytes)");
+    }
+    let unavailable = || failure(StatusCode::SERVICE_UNAVAILABLE, "enrollment bundle unavailable");
+    let (reply, result) = tokio::sync::oneshot::channel();
+    if web.jobs.try_send(crate::DatabaseJob::EnrollmentBundle { invitation_code, endpoints, reply }).is_err() {
+        return unavailable();
+    }
+    match tokio::time::timeout(Duration::from_secs(12), result).await {
+        Ok(Ok(Ok(bundle))) => Json(bundle).into_response(),
+        Ok(Ok(Err(EnrollmentBundleError::InvalidEndpoints(message)))) => failure(StatusCode::BAD_REQUEST, &message),
+        Ok(Ok(Err(EnrollmentBundleError::InactiveInvitation))) => failure(StatusCode::CONFLICT, "invitation is invalid, expired, or exhausted"),
+        _ => unavailable(),
+    }
+}
+
 async fn mutate(
     State(web): State<Web>,
     headers: HeaderMap,
@@ -1758,6 +1799,7 @@ fn web_router(jobs: crate::DatabaseSender, keys: impl Into<Arc<Keys>>, trusted_p
         attempts: Arc::new(std::sync::Mutex::new(LoginAttempts::default())),
         inventory_events,
         inventory_subscribers: Arc::new(tokio::sync::Semaphore::new(32)),
+        enrollment_links: enrollment_link::Store::shared(),
     };
     Router::new()
         .route("/login", post(login))
@@ -1770,6 +1812,9 @@ fn web_router(jobs: crate::DatabaseSender, keys: impl Into<Arc<Keys>>, trusted_p
         .route("/inventory/events", get(inventory_events_handler))
         .route("/status", get(status))
         .route("/invites", post(invite))
+        .route("/enrollment-bundle", post(enrollment_bundle))
+        .route("/enrollment-link", post(enrollment_link::create))
+        .route(enrollment_link::REDEEM_PATH, post(enrollment_link::redeem))
         .route("/actions", post(mutate))
         .layer(axum::middleware::from_fn_with_state(web.clone(), guard))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
@@ -1779,18 +1824,13 @@ fn web_router(jobs: crate::DatabaseSender, keys: impl Into<Arc<Keys>>, trusted_p
 #[cfg(test)]
 pub(crate) async fn test_gateway(
     jobs: crate::DatabaseSender,
+    keys: Arc<Keys>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let app = Router::new().nest(
         "/admin",
         web_router(
             jobs,
-            Keys {
-                origin: "https://controller.example".into(),
-                issuer: "test".into(),
-                audience: "browser".into(),
-                active: "test".into(),
-                keys: BTreeMap::from([("test".into(), "a".repeat(32))]),
-            },
+            keys,
             None,
             tokio::sync::watch::channel(()).1,
         ),
@@ -2184,6 +2224,10 @@ mod tests {
         assert!(!set_cookie.contains("Domain="));
         let cookie = set_cookie.split(';').next().unwrap();
         let auth = format!("Cookie: {cookie}\r\n");
+        let bundle_request = r#"{"invitation_code":"live","endpoints":["controller.example:443"]}"#;
+        assert_eq!(request(first, "POST", "enrollment-bundle", &format!(
+            "{auth}Origin: https://evil.example\r\nContent-Type: application/json\r\n"
+        ), bundle_request).await.0, 403);
         assert_eq!(
             request(
                 first,

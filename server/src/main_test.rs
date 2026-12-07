@@ -19,6 +19,7 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
             completed,
             identity::Keypair::generate_ed25519(),
             "test".into(),
+            String::new(),
             tokio::sync::watch::channel(()).0,
         );
         assert_eq!(
@@ -140,6 +141,7 @@ async fn bounded_worker_keeps_executor_responsive_and_preserves_disconnected_wri
             completed,
             identity::Keypair::generate_ed25519(),
             "test".into(),
+            String::new(),
             tokio::sync::watch::channel(()).0,
         );
     })
@@ -281,10 +283,66 @@ fn authenticated_client_version_is_reported_without_openvpn() {
     assert!(matches!(control_response(&mut conn, &controller.public().to_peer_id(), "", &controller, "test", request("0.2.1".into())).0, ControlResponse::Rejected(_)));
     assert!(inventory(&mut conn).get("client_version").is_none());
     for version in ["0.2.1", "0.2.2-rc.1+test"] {
-        assert!(matches!(control_response(&mut conn, &peer, "", &controller, "test", request(version.into())).0, ControlResponse::Features(_)));
+        assert!(matches!(control_response(&mut conn, &peer, "", &controller, "test", request(version.into())).0,
+            ControlResponse::Features(reply) if reply.controller_version() == Some(env!("CARGO_PKG_VERSION"))));
         let node = inventory(&mut conn);
         assert_eq!(node["client_version"], version);
         assert_eq!(node["features"]["wireguard"], true);
         assert!(node.get("openvpn_listener_ports").is_none());
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn browser_enrollment_bundle_uses_live_invite_without_consuming_it() {
+    use diesel::connection::SimpleConnection;
+
+    let mut conn = diesel::SqliteConnection::establish(":memory:").unwrap();
+    crate::db::migrate(&mut conn, true).unwrap();
+    conn.batch_execute("INSERT INTO invites (id, code, expires_at, used_count, max_uses) VALUES
+        (1, 'live', NULL, 0, 1), (2, 'expired', '2000-01-01 00:00:00', 0, NULL),
+        (3, 'exhausted', NULL, 1, 1);").unwrap();
+    let key = identity::Keypair::generate_ed25519();
+    let public = key.public();
+    let psk = format!("/key/swarm/psk/1.0.0/\n/base16/\n{}", "01".repeat(32));
+    let (jobs, work) = tokio::sync::mpsc::channel(4);
+    let (completed, _results) = tokio::sync::mpsc::channel(1);
+    let worker_psk = psk.clone();
+    let worker = tokio::task::spawn_blocking(move || {
+        database_worker(conn, work, completed, key, "test-network".into(), worker_psk,
+            tokio::sync::watch::channel(()).0)
+    });
+    let (keys, token) = admin::test_credentials();
+    let (address, gateway) = admin::test_gateway(jobs, keys).await;
+    let cookie = format!("__Host-cat4igp={token}");
+    let payload = |code: &str, endpoint: &str| serde_json::json!({
+        "invitation_code": code, "endpoints": [endpoint],
+    }).to_string();
+    let live = payload("live", "192.0.2.1:443");
+    assert_eq!(admin::test_request(address, "enrollment-bundle", "", Some(&live)).await.0, 401);
+    for code in ["missing", "expired", "exhausted"] {
+        let (status, _, body) = admin::test_request(address, "enrollment-bundle", &cookie,
+            Some(&payload(code, "192.0.2.1:443"))).await;
+        assert_eq!(status, 409);
+        assert!(!body.contains("private_network_key"));
+    }
+    let invalid = payload("live", "https://host:443");
+    assert_eq!(admin::test_request(address, "enrollment-bundle", &cookie, Some(&invalid)).await.0, 400);
+    for _ in 0..2 {
+        let (status, headers, body) = admin::test_request(address, "enrollment-bundle", &cookie, Some(&live)).await;
+        assert_eq!(status, 200);
+        assert!(headers.contains("cache-control: no-store"));
+        let bundle: cat4igp_shared::control::EnrollmentBundle = serde_json::from_str(&body).unwrap();
+        let peer = public.to_peer_id().to_string();
+        assert_eq!(bundle.bootstrap_addresses, [format!("/ip4/192.0.2.1/tcp/443/p2p/{peer}")]);
+        assert_eq!(bundle.controller_peer_id, peer);
+        assert_eq!(bundle.controller_signing_key, hex_encode(&public.encode_protobuf()));
+        assert_eq!(bundle.network_id, "test-network");
+        assert!(bundle.private_network_key == psk);
+        assert_eq!(bundle.invitation_code, "live");
+    }
+    gateway.abort();
+    let _ = gateway.await;
+    let invites = crate::db::get_invites(&mut worker.await.unwrap()).unwrap();
+    assert_eq!(invites.len(), 3);
+    assert_eq!(invites.iter().find(|invite| invite.code == "live").unwrap().used_count, 0);
 }

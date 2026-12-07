@@ -7,7 +7,6 @@ async fn openvpn_identity_is_generated_at_daemon_initialization() {
     let directory = TempDir::new().unwrap();
     let config = ClientConfig {
         data_dir: directory.path().to_owned(),
-        openvpn: Some(crate::config::OpenvpnConfig { certificate: None, private_key: None }),
         ..Default::default()
     };
     let daemon = Daemon::new(config.clone()).await.unwrap();
@@ -16,6 +15,17 @@ async fn openvpn_identity_is_generated_at_daemon_initialization() {
     drop(daemon);
     let _restarted = Daemon::new(config.clone()).await.unwrap();
     assert_eq!(material(), first);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn disabled_openvpn_does_not_provision_an_identity() {
+    let directory = TempDir::new().unwrap();
+    let mut config = ClientConfig { data_dir: directory.path().to_owned(), ..Default::default() };
+    config.openvpn.as_mut().unwrap().enabled = false;
+    let daemon = Daemon::new(config).await.unwrap();
+    assert!(daemon.feature_support().openvpn.is_none());
+    assert!(!directory.path().join("openvpn-identity").exists());
 }
 
 #[tokio::test]
@@ -466,10 +476,10 @@ async fn run_stop_cancel_restart_preserves_socket_and_config() {
 
 #[tokio::test]
 async fn ipc_process_kill_retries_durable_wire_result() {
-    async fn register(directory: std::path::PathBuf, bundle: String) -> Result<(), String> {
+    async fn register(directory: std::path::PathBuf, bundle: Option<String>) -> Result<(), String> {
         let client = client::DaemonClient::new(&directory.join("daemon.sock"), &directory).unwrap();
         match client
-            .send_request(DaemonRequest::RegisterBundle { bundle })
+            .send_request(bundle.map_or(DaemonRequest::ResumeEnrollment, |bundle| DaemonRequest::RegisterBundle { bundle }))
             .await
         {
             Ok(DaemonResponse::Ok(_)) => Ok(()),
@@ -697,6 +707,27 @@ async fn controller_snapshot_age_is_process_local_and_monotonic() {
     assert!(matches!(daemon.clone_for_handler().handle_status().await, DaemonResponse::Status { controller_snapshot_age_seconds: Some(age), .. } if age >= 65));
     let restarted = Daemon::new(config).await.unwrap();
     assert!(matches!(restarted.handle_status().await, DaemonResponse::Status { controller_snapshot_age_seconds: None, .. }));
+}
+
+#[tokio::test]
+async fn diagnostics_separates_enrollment_from_snapshot_health_and_redacts_errors() {
+    let directory = TempDir::new().unwrap();
+    let daemon = Daemon::new(ClientConfig { data_dir: directory.path().to_path_buf(), ..Default::default() }).await.unwrap();
+    let mut config = ServerConfig::new("192.0.2.42".into(), "private-invite".into());
+    config.control_node_id = Some(7);
+    *daemon.server_config.lock().await = Some(config);
+    daemon.memory.set_last_poll_error(Some("failed forwarding to 192.0.2.42".into())).await;
+
+    assert!(matches!(daemon.handle_status().await, DaemonResponse::Status {
+        enrolled: Some(true), controller_snapshot_age_seconds: None, tunnel_progress: None, ..
+    }));
+    let response = daemon.handle_request(DaemonRequest::Diagnostics, &daemon.secret.secret).await;
+    let report = serde_json::to_value(response).unwrap();
+    assert_eq!(report["Diagnostics"]["enrolled"], true);
+    assert!(report["Diagnostics"]["controller_snapshot_age_seconds"].is_null());
+    assert!(report["Diagnostics"]["tunnel_progress"].is_null());
+    let encoded = report.to_string();
+    assert!(!encoded.contains("192.0.2.42") && !encoded.contains("private-invite"));
 }
 
 #[tokio::test]

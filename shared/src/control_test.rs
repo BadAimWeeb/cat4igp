@@ -38,6 +38,44 @@ fn client_report_preserves_flat_legacy_features_wire_shape() {
 }
 
 #[test]
+fn controller_version_preserves_legacy_features_wire_shape() {
+    #[derive(Deserialize)]
+    enum LegacyResponse {
+        Features(FeatureSupport),
+    }
+
+    let legacy = serde_json::json!({"Features": {"wireguard": true}});
+    let ControlResponse::Features(reply) = serde_json::from_value(legacy).unwrap() else {
+        panic!("expected features");
+    };
+    assert!(reply.features.wireguard);
+    assert_eq!(reply.controller_version(), None);
+
+    let features = FeatureSupport::server();
+    let version = "1.2.3-rc.1+test";
+    let wire = serde_json::to_value(ControlResponse::Features(ControllerFeatures::new(features, version))).unwrap();
+    let LegacyResponse::Features(legacy_features) = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(legacy_features, features);
+    let ControlResponse::Features(reply) = serde_json::from_value(wire).unwrap() else {
+        panic!("expected features");
+    };
+    assert_eq!(reply.features, features);
+    assert_eq!(reply.controller_version(), Some(version));
+}
+
+#[test]
+fn invalid_controller_versions_are_not_exposed() {
+    for version in ["", "release\ncredential", "release/credential", &"x".repeat(129)] {
+        let wire = serde_json::json!({"Features": {"wireguard": true, "controller_version": version}});
+        let ControlResponse::Features(reply) = serde_json::from_value(wire).unwrap() else {
+            panic!("expected features");
+        };
+        assert!(reply.features.wireguard);
+        assert_eq!(reply.controller_version(), None);
+    }
+}
+
+#[test]
 fn openvpn_stun_address_classes_are_family_specific() {
     for (ipv6, public, rejected) in [
         (false, "8.8.8.8", &["10.0.0.1", "127.0.0.1", "100.64.0.1", "169.254.1.1", "192.0.2.1", "198.18.1.1", "224.0.0.1"][..]),

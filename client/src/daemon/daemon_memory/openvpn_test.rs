@@ -72,7 +72,7 @@ fn configured() -> (tempfile::TempDir, DaemonMemory) {
     std::fs::write(&private_key, KEY).unwrap();
     std::fs::set_permissions(&private_key, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut config = ClientConfig::default();
-    config.openvpn = Some(OpenvpnConfig { certificate: Some(certificate), private_key: Some(private_key) });
+    config.openvpn = Some(OpenvpnConfig { enabled: true, certificate: Some(certificate), private_key: Some(private_key) });
     (dir, DaemonMemory::new(config))
 }
 
@@ -225,7 +225,7 @@ fn command(args: &[&str]) {
     assert!(output.status.success(), "ip {args:?}: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-fn automatic() -> OpenvpnConfig { OpenvpnConfig { certificate: None, private_key: None } }
+fn automatic() -> OpenvpnConfig { OpenvpnConfig { enabled: true, certificate: None, private_key: None } }
 
 /// (device, listener bind, dialer remote): TUN over IPv4, TAP over an IPv6 wildcard listener.
 fn modes() -> [(OpenvpnDevice, &'static str, &'static str); 2] {

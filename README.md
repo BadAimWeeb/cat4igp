@@ -108,15 +108,63 @@ directory](https://c4i-repo.badaimweeb.me/portable/v0.1.1/SHA256SUMS) and on
 
 Packages do not start the service automatically. Review `/etc/cat4igp/client.toml`,
 then start `cat4igp-client` with `systemctl`, `rc-service`, or
-`/etc/init.d/cat4igp-client start` on OpenWrt. With the service running, enroll
-using `cat4igp-client register-bundle --bundle /secure/enrollment.json` and a
-trusted bundle from your operator.
+`/etc/init.d/cat4igp-client start` on OpenWrt. For a standalone binary, run
+`cat4igp-client daemon` explicitly.
+
+Create an invite in the controller Admin GUI and download its enrollment bundle.
+Use the TCP control endpoint reachable from the client, including any forwarded
+port. Transfer the bundle securely, then run with the client daemon running:
+
+```sh
+cat4igp-client register-bundle --bundle ./cat4igp-enrollment.json
+```
+
+Treat the bundle like a password and delete it after registration.
+
+For fileless enrollment, use **Create one-time link** in the invite panel and
+run the generated command on the joining node:
+
+```sh
+cat4igp-client register-bundle --url 'https://controller.example/admin/enrollment-link/redeem#…'
+```
+
+The browser encrypts the bundle before uploading it. The URL fragment contains
+the decryption key and stays on the client; the controller stores only
+ciphertext and serves it once within 10 minutes. Fetching it does not consume
+the invite. If the download never reached the daemon, generate a new link for
+the same live invite. If the daemon saved the pending enrollment before a
+connection error, run `cat4igp-client register-bundle --resume` to retry with
+the same identity without downloading the bundle again.
+If you run an HTTPS reverse proxy, allow request bodies up to 24 KiB on
+`POST /admin/enrollment-link`.
+
+For external hosting, copy the ciphertext to any paste that offers a direct raw
+HTTPS URL without login or redirects. The GUI can also POST ciphertext to a
+paste upload endpoint that accepts `text/plain` and permits cross-origin requests.
+If upload is blocked or the service needs a different API, use the copy option.
+Paste retention and one-use behavior depend on the provider.
+
+Treat the full link and join command like a password: shell history, the clipboard,
+and messaging tools may retain them. To keep the link out of command arguments,
+run `cat4igp-client register-bundle --url -` and supply one URL on standard input.
+Pass paste links to the CLI, not a browser: JavaScript on a paste site could
+read the fragment if you open the full link there.
+Never upload the plaintext bundle to a paste.
 
 Clients built with DNS bootstrap support accept `/dns4` and `/dns6` controller
 addresses in trusted bundles, alongside `/ip4` and `/ip6`. The controller must
 still match the bundle's pinned peer ID and signing key. Updated clients pull
-their first snapshot after enrollment without a service restart; check `status`
-for the controller snapshot age.
+their first snapshot after enrollment without a service restart.
+
+`cat4igp-client status` shows enrollment, verified snapshot age, and WireGuard
+proposal progress separately. A locally unanswered proposal was seen by this
+client; it does not mean that the peer received it. Without a verified topology
+the client cannot tell which proposals the controller intended to deliver.
+
+Run `cat4igp-client diagnostics > diagnostics.json` to export a redacted report.
+It contains versions when known, snapshot age, proposal counts, and recent
+observed transitions. It omits invite codes, keys, addresses, raw errors, and
+real node and tunnel IDs. Transition history starts when the daemon starts.
 
 ### Controller
 

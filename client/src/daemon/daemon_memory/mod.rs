@@ -98,7 +98,7 @@ impl DaemonMemory {
             l2tp_v2: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(target_os = "linux")]
             openvpn: Arc::new(Mutex::new(HashMap::new())),
-            openvpn_config: client_config.openvpn.clone(),
+            openvpn_config: client_config.openvpn.filter(|openvpn| openvpn.enabled),
             #[cfg(target_os = "linux")]
             openvpn_data_dir: client_config.data_dir,
             #[cfg(target_os = "linux")]

@@ -121,7 +121,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    fn automatic() -> OpenvpnConfig { OpenvpnConfig { certificate: None, private_key: None } }
+    fn automatic() -> OpenvpnConfig { OpenvpnConfig { enabled: true, certificate: None, private_key: None } }
 
     #[test]
     fn generated_identity_is_private_stable_and_unique() {

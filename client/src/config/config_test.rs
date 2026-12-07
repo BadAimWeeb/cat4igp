@@ -105,11 +105,15 @@ fn registration_material_is_not_client_configuration() {
 
 #[test]
 fn openvpn_identity_paths_are_optional_only_as_a_pair() {
-    let source = toml::to_string(&ClientConfig::default()).unwrap();
-    assert!(toml::from_str::<ClientConfig>(&source).unwrap().openvpn.is_none());
+    let source = toml::to_string(&ClientConfig { openvpn: None, ..Default::default() }).unwrap();
+    let migrated = toml::from_str::<ClientConfig>(&source).unwrap();
+    assert_eq!(migrated.openvpn, ClientConfig::default().openvpn);
     let source = format!("{source}\n[openvpn]\n");
     let automatic = toml::from_str::<ClientConfig>(&source).unwrap().openvpn.unwrap();
+    assert!(automatic.enabled);
     assert_eq!((automatic.certificate, automatic.private_key), (None, None));
+    let disabled = toml::from_str::<ClientConfig>(&format!("{source}enabled = false")).unwrap();
+    assert!(!disabled.openvpn.unwrap().enabled);
     for partial in ["certificate = '/tmp/cert.pem'", "private_key = '/tmp/key.pem'"] {
         assert!(toml::from_str::<ClientConfig>(&format!("{source}{partial}")).is_err());
     }

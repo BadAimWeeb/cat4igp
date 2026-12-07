@@ -748,10 +748,33 @@ pub enum ControlRequest {
     WireguardStats(Vec<WireguardStats>),
 }
 
+/// Capabilities and release reported by the authenticated controller RPC peer.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ControllerFeatures {
+    // Preserve the Features response shape for older clients.
+    #[serde(flatten)]
+    pub features: FeatureSupport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    controller_version: Option<String>,
+}
+
+impl ControllerFeatures {
+    pub fn new(features: FeatureSupport, controller_version: &str) -> Self {
+        Self { features, controller_version: Some(controller_version.into()) }
+    }
+
+    pub fn controller_version(&self) -> Option<&str> {
+        self.controller_version.as_deref().filter(|version| {
+            !version.is_empty() && version.len() <= 128
+                && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum ControlResponse {
     Enrolled(EnrollmentResponse),
-    Features(FeatureSupport),
+    Features(ControllerFeatures),
     SnapshotEnvelope(EncryptedEnvelope),
     Accepted,
     Rejected(String),

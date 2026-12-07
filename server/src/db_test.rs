@@ -1197,12 +1197,15 @@ fn wireguard_live_reports_are_scoped_to_tunnel_members() {
     migrate(&mut conn, true).unwrap();
     conn.batch_execute("INSERT INTO nodes(id,name,auth_key) VALUES(1,'a','a'),(2,'b','b'),(3,'c','c');").unwrap();
     create_wireguard_tunnel(&mut conn, 1, 2, 1420, false).unwrap();
+    conn.batch_execute("UPDATE wireguard_tunnels SET peer1_answered=1, peer2_answered=3 WHERE id=1").unwrap();
     let sample = WireguardStats { tunnel_id: 1, peer_endpoint: Some("192.0.2.10:51820".parse().unwrap()), local_bridge: false,
         last_handshake_ms: Some(123), rx_bytes: u64::MAX, tx_bytes: 10 };
     for node in [1, 3] { record_wireguard_stats(&mut conn, node, std::slice::from_ref(&sample)).unwrap(); }
     let data = crate::admin::read(&mut conn, crate::admin::Operation::Inventory).unwrap();
     let tunnel = &data["tunnels"][0];
     assert!(tunnel["endpoint_peer2"].is_null());
+    assert_eq!(tunnel["peer1_answered"], "Answered");
+    assert_eq!(tunnel["peer2_answered"], "RejectedNoIpStack");
     assert!(tunnel.get("live_peer2").is_none());
     assert_eq!(tunnel["live_peer1"]["peer_endpoint"], "192.0.2.10:51820");
     assert_eq!(tunnel["live_peer1"]["rx_bytes"], u64::MAX.to_string());

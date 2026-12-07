@@ -83,6 +83,8 @@ try {
   assert.equal(inventory.nodes.length, 3);
   assert.doesNotMatch(JSON.stringify(inventory), /invite_code|demo-password/);
   assert.equal(inventory.tunnels[0].refresh_mode, "current");
+  assert.equal(inventory.tunnels[0].peer1_answered, "Answered");
+  assert.equal(inventory.tunnels[0].peer2_answered, "RejectedNoIpStack");
   const refresh = { action: "set_tunnel_refresh_mode", tunnel_id: 1, mode: "proxy" };
   const refreshKey = randomUUID();
   const refreshResult = (await action(refresh, refreshKey)).data;

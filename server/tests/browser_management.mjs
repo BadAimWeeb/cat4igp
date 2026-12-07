@@ -136,6 +136,192 @@ try {
     await wait(`!!document.querySelector('.inventory')`);
   }
   const cookies = async () => (await command('storage.getCookies', { filter: { name: '__Host-cat4igp' } })).cookies;
+  async function verifyEnrollmentBundle() {
+    const field = 'textarea[name=endpoints]';
+    const filename = 'cat4igp-enrollment.json';
+    const join = `cat4igp-client register-bundle --bundle ./${filename}`;
+    await wait(`!!document.querySelector('${field}')`);
+    await wait(`document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+    const inviteRows = `document.querySelector('.inventory tbody').rows.length`;
+    const before = await evaluate(inviteRows);
+    await labels(field);
+    assert.equal(await evaluate(`Array.from(document.querySelectorAll('.secret label')).find(l => l.textContent === 'Join command').control.value`), join);
+    const secretField = label => `Array.from(document.querySelectorAll('.secret label')).find(l => l.textContent === ${JSON.stringify(label)})?.control.value`;
+    const setField = (name, value) => evaluate(`(() => {
+      const input = document.querySelector(${JSON.stringify(`input[name=${name}]`)});
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    const linkValue = secretField('Enrollment link');
+    const linkCommand = secretField('Link join command');
+    const ciphertext = secretField('Encrypted bundle');
+    const pasteUpload = new URL('/fixture/paste-upload', config.cross_origin).href;
+    const rawPaste = new URL('/fixture/raw-paste?item=one', config.cross_origin).href;
+    const fill = async value => {
+      await evaluate(`document.querySelector('${field}').focus(); document.querySelector('${field}').select()`);
+      await keys(value);
+    };
+    // Observe the actual blob and download filename without writing the fixture secret to disk.
+    await evaluate(`(() => {
+      const create = URL.createObjectURL;
+      const revoke = URL.revokeObjectURL;
+      const anchorClick = HTMLAnchorElement.prototype.click;
+      const blobs = new Map();
+      URL.createObjectURL = function(blob) {
+        const url = create.call(this, blob);
+        blobs.set(url, blob);
+        return url;
+      };
+      URL.revokeObjectURL = function(url) {
+        if (blobs.delete(url)) window.bundleUrlRevoked = true;
+        revoke.call(this, url);
+      };
+      HTMLAnchorElement.prototype.click = function() {
+        const blob = blobs.get(this.href);
+        if (!blob) return anchorClick.call(this);
+        window.checkBundleDownload = blob.text().then(text => {
+          const bundle = JSON.parse(text);
+          window.downloadedEnrollmentBundle = bundle;
+          const peer = bundle.controller_peer_id;
+          const code = document.querySelector('.secret input').value;
+          return this.download === '${filename}' && blob.type === 'application/json' &&
+            !!peer && !!bundle.private_network_key && !!bundle.controller_signing_key &&
+            bundle.invitation_code === code &&
+            JSON.stringify(bundle.bootstrap_addresses) === JSON.stringify([
+              '/dns4/mesh.example/tcp/4443/p2p/' + peer,
+              '/dns6/mesh.example/tcp/4443/p2p/' + peer,
+              '/ip6/2001:db8::5/tcp/5050/p2p/' + peer,
+            ]) && !JSON.stringify([localStorage, sessionStorage]).includes(bundle.private_network_key) &&
+            !document.body.textContent.includes(bundle.private_network_key);
+        });
+      };
+      const clipboardWrite = Clipboard.prototype.writeText;
+      Clipboard.prototype.writeText = function(text) {
+        window.copiedJoinCommand = text;
+        return Promise.resolve();
+      };
+      const fetch = window.fetch;
+      window.fetch = function(input, options) {
+        if (input === '/admin/enrollment-link') window.hostedLinkRequest = JSON.parse(options.body);
+        if (String(input) === ${JSON.stringify(pasteUpload)}) {
+          window.pasteUploadRequest = options;
+          return Promise.resolve(new Response(null, { status: 201 }));
+        }
+        return fetch.call(this, input, options);
+      };
+      window.decryptEnrollmentFixture = async (blob, secret) => {
+        const decode = value => Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+        const envelope = 'cat4igp-bundle-v1';
+        const prefix = envelope + '.';
+        if (!blob.startsWith(prefix) || !/^[A-Za-z0-9_-]+$/.test(blob.slice(prefix.length)) || !/^[A-Za-z0-9_-]{43}$/.test(secret)) return false;
+        const key = await crypto.subtle.importKey('raw', decode(secret), 'AES-GCM', false, ['decrypt']);
+        const bytes = decode(blob.slice(prefix.length));
+        const json = new TextDecoder().decode(await crypto.subtle.decrypt({
+          name: 'AES-GCM', iv: bytes.subarray(0, 12), additionalData: new TextEncoder().encode(envelope),
+        }, key, bytes.subarray(12)));
+        return JSON.stringify(JSON.parse(json)) === JSON.stringify(window.downloadedEnrollmentBundle);
+      };
+      window.restoreBundleTest = () => {
+        URL.createObjectURL = create;
+        URL.revokeObjectURL = revoke;
+        HTMLAnchorElement.prototype.click = anchorClick;
+        Clipboard.prototype.writeText = clipboardWrite;
+        window.fetch = fetch;
+        delete window.downloadedEnrollmentBundle;
+        delete window.hostedLinkRequest;
+        delete window.pasteUploadRequest;
+        delete window.decryptEnrollmentFixture;
+        delete window.hostedFixtureKey;
+        delete window.checkBundleDownload;
+        delete window.bundleUrlRevoked;
+        delete window.copiedJoinCommand;
+        delete window.restoreBundleTest;
+      };
+    })()`);
+    try {
+      await click('Copy join command');
+      assert.equal(await evaluate('window.copiedJoinCommand === ' + JSON.stringify(join)), true);
+      await fill('mesh.example:0');
+      await click('Download enrollment bundle');
+      await wait(`!!document.querySelector('.secret [role=alert]')`);
+      assert.equal(await evaluate('!!window.checkBundleDownload'), false);
+      await fill('mesh.example:4443\uE007[2001:db8::5]:5050');
+      await click('Download enrollment bundle');
+      await wait('!!window.checkBundleDownload');
+      assert.equal(await evaluate('window.checkBundleDownload'), true, 'downloaded bundle is bound to the fresh invitation and custom TCP endpoints');
+      await wait('!!window.bundleUrlRevoked');
+      assert.equal(await evaluate(inviteRows), before, 'bundle download must not create another invite');
+
+      await click('Create one-time enrollment link');
+      await wait(`!!(${linkValue})`);
+      await click('Copy enrollment link');
+      assert.equal(await evaluate(`window.copiedJoinCommand === (${linkValue})`), true);
+      await click('Copy link join command');
+      assert.equal(await evaluate(`window.copiedJoinCommand === (${linkCommand}) && (${linkCommand}) === "cat4igp-client register-bundle --url '" + (${linkValue}) + "'"`), true);
+      assert.equal(await evaluate(`(async () => {
+        const link = new URL(${linkValue});
+        if (link.origin !== location.origin || link.pathname !== '/admin/enrollment-link/redeem' || link.search ||
+            !/^#[A-Za-z0-9_-]{43}\\.[A-Za-z0-9_-]{43}$/.test(link.hash)) return false;
+        const [key, token] = link.hash.slice(1).split('.');
+        window.hostedFixtureKey = key;
+        link.hash = '';
+        const options = { method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) };
+        const response = await fetch(link, options);
+        const blob = await response.text();
+        const replay = await fetch(link, options);
+        return response.ok && replay.status === 404 && response.headers.get('Content-Type').startsWith('text/plain') &&
+          response.headers.get('Cache-Control').includes('no-store') &&
+          Object.keys(window.hostedLinkRequest).join() === 'blob' && window.hostedLinkRequest.blob === blob &&
+          await window.decryptEnrollmentFixture(blob, key);
+      })()`), true, 'hosted link redeems once without authentication and decrypts the same enrollment bundle');
+
+      await click('Prepare encrypted paste');
+      await wait(`!!(${ciphertext})`);
+      await click('Copy encrypted bundle');
+      assert.equal(await evaluate(`window.copiedJoinCommand === (${ciphertext}) && !window.pasteUploadRequest && !(${linkValue})`), true);
+      await setField('raw_url', 'https://example.test/raw#existing-fragment');
+      await click('Create paste link');
+      await wait(`document.querySelector('[aria-label="Encrypted enrollment link"] [role=alert]')?.textContent.includes('without credentials or a fragment')`);
+      await setField('raw_url', rawPaste);
+      await click('Create paste link');
+      await wait(`!!(${linkValue})`);
+      assert.equal(await evaluate(`(async () => {
+        const link = new URL(${linkValue});
+        const key = link.hash.slice(1);
+        link.hash = '';
+        return link.href === ${JSON.stringify(rawPaste)} && key !== window.hostedFixtureKey &&
+          !window.pasteUploadRequest && await window.decryptEnrollmentFixture(${ciphertext}, key);
+      })()`), true, 'external paste link uses its own key and decrypts the same enrollment bundle');
+      await evaluate(`document.querySelector('.secret details').open = true`);
+      await setField('upload_url', pasteUpload);
+      await click('Upload encrypted bundle');
+      await wait(`!!window.pasteUploadRequest`);
+      assert.equal(await evaluate(`(() => {
+        const req = window.pasteUploadRequest;
+        return req.body === (${ciphertext}) && req.method === 'POST' && req.headers['Content-Type'] === 'text/plain' &&
+          req.credentials === 'omit' && req.redirect === 'error' && req.referrerPolicy === 'no-referrer' &&
+          !req.body.includes(new URL(${linkValue}).hash.slice(1));
+      })()`), true, 'explicit paste upload sends only ciphertext with no credentials or redirects');
+      assert.equal(await evaluate(inviteRows), before, 'encrypted links must not create another invite');
+    } finally {
+      await evaluate('window.restoreBundleTest()');
+    }
+    if (process.argv.includes('--enrollment-bundle')) {
+      await click('Dismiss code');
+      await wait(`!document.querySelector('.secret')`);
+    }
+    console.log('PASS browser: enrollment file download, one-time encrypted link decryption/replay, and optional raw paste');
+  }
+  management: {
+  if (process.argv.includes('--enrollment-bundle')) {
+    await login();
+    await evaluate(`document.querySelector('nav button[aria-label=Invites]').click()`);
+    await wait(`!!document.querySelector('select[name=mesh]') && document.querySelector('main').getAttribute('aria-busy') === 'false'`);
+    await click('Create invite');
+    await verifyEnrollmentBundle();
+    break management;
+  }
   await wait(`!!document.querySelector('input[name=password]')`);
   assert.equal(await evaluate(`getComputedStyle(document.documentElement).colorScheme`),
     await evaluate(`matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'`));
@@ -380,6 +566,7 @@ try {
       meshes: [1, 2].map(id => ({ id, name: 'Fixture mesh ' + id, auto_wireguard: true, mtu: 1420, fec: id === 2, wireguard_family: id === 2 ? 'ipv6' : 'both' })),
       memberships: [{ node_id: 1, mesh_id: 1 }, { node_id: 2, mesh_id: 2 }], invites: [],
       tunnels: [{ id: 7, node_id_peer1: 2, node_id_peer2: 1, ipv6: false, mtu: 1420, intents: [],
+        peer1_answered: 'Answered', peer2_answered: 'RejectedNoIpStack',
         live_peer1: { peer_endpoint: '198.51.100.2:53123', local_bridge: false, last_handshake_ms: Date.now(), reported_at_ms: Date.now(), tx_bytes: '723', rx_bytes: '512' },
         endpoint_peer1: '192.0.2.2:51820', endpoint_peer2: '192.0.2.1:51820', address_peer1: '169.254.1.0', address_peer2: '169.254.1.1' }],
       l2tp_tunnels: [], l2tp_v2_tunnels: []
@@ -452,6 +639,9 @@ try {
   assert.equal(await evaluate(`document.querySelector('.inventory thead th:nth-child(3)').textContent`), 'Created');
   assert.match(await evaluate(`document.querySelector('.inventory tbody time').getAttribute('datetime')`), /T.*Z$/);
   assert.match(await evaluate(`document.querySelector('.inventory tbody tr:last-child').textContent`), /Not observed/);
+  await evaluate(`window.membershipFixture.inventory.nodes[0].last_seen = new Date(Date.now() + 60_000).toISOString()`);
+  await click('Refresh');
+  await wait(`document.querySelector('.inventory tbody time')?.textContent === 'now' && !document.querySelector('main[aria-busy=true]')`);
   assert.equal(await evaluate(`document.querySelectorAll('nav button').length === 4 && !document.querySelector('nav').textContent.includes('Memberships')`), true);
   await manage('Actions for node #1', 'Manage memberships');
   await wait(`document.activeElement.tagName === 'H1' && document.activeElement.textContent === 'Memberships · Fixture node 1 · #1'`);
@@ -489,6 +679,7 @@ try {
   await wait(`document.querySelector('h1')?.textContent === 'Tunnels'`);
   await wait(`document.querySelector('[role=tabpanel]')?.textContent.includes('198.51.100.2:53123')`);
   assert.match(await evaluate(`document.querySelector('[role=tabpanel]').textContent`), /192\.0\.2\.2:51820.*Running.*198\.51\.100\.2:53123.*TX 723 B.*RX 512 B.*No report/s);
+  assert.match(await evaluate(`document.querySelector('[role=tabpanel] tbody tr td:nth-child(3)').textContent`), /Fixture node 2.*Answered.*Fixture node 1.*Rejected: required IP stack unavailable/s);
   assert.equal(await evaluate(`document.querySelector('[role=tab][aria-selected=true]').textContent`), 'WireGuard');
   assert.equal(await evaluate(`!!Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Add L2TPv2 tunnel')`), false);
   const formData = async () => JSON.parse(await evaluate(`JSON.stringify(Object.fromEntries(new FormData(document.querySelector('[role=dialog] form'))))`));
@@ -1028,6 +1219,7 @@ try {
   await click('Create invite');
   await wait(`document.querySelector('.inventory tbody')?.textContent.includes('#${meshId}B')`);
   console.log('PASS browser: Full-mesh and A/B group types, A/B membership selectors in both views, and mesh-scoped invite ID with group suffix');
+  await verifyEnrollmentBundle();
   await command('storage.setCookie', { cookie: { name: '__Host-cat4igp', value: { type: 'string', value: config.expired }, domain: 'localhost', path: '/', secure: true, httpOnly: true, sameSite: 'strict', expiry: Math.floor(Date.now()/1000)+900 } });
   assert.ok((await cookies())[0].value.value === config.expired, 'synthetic expired token was not retained');
   assert.equal(await evaluate(`fetch('/admin/me').then(r=>r.status)`), 401);
@@ -1050,6 +1242,7 @@ try {
   console.log('PASS browser: system theme default, keyboard dark/light toggle, persisted light reload; row menu Enter/ArrowDown/Escape restores focus');
   console.log('PASS browser: computed MUI outline/label/focus/dark/disabled styles, table component classes + cell styles, native select and checkbox FormData + keyboard checked state');
   console.log('PASS browser: selected list navigation + named counts, responsive wrapping, theme panel spacing, primary/text button hierarchy, rename dialog footer/form association + keyboard Escape');
+  }
   await command('session.end');
   ws.close();
   child.kill();

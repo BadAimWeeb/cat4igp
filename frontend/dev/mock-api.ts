@@ -64,7 +64,7 @@ function reportedOpenvpnPins(listener: Inventory["nodes"][number], dialer: Inven
   return pins;
 }
 
-export function createMockApi() {
+export function createMockApi({ expanded = false } = {}) {
   const now = Date.now();
   const demoPin = (id: number) => Array(32).fill(id.toString(16).padStart(2, "0")).join(":");
   const inventory: Inventory = {
@@ -107,16 +107,13 @@ export function createMockApi() {
         node_id_peer2: 2,
         ipv6: false,
         endpoint_peer1: "192.0.2.10:51820",
-        endpoint_peer2: "198.51.100.20:51820",
+        endpoint_peer2: null,
+        peer1_answered: "Answered",
+        peer2_answered: "RejectedNoIpStack",
         live_peer1: {
           peer_endpoint: "198.51.100.20:60432", local_bridge: false,
-          last_handshake_ms: now - 18_000, reported_at_ms: now,
+          last_handshake_ms: now - 240_000, reported_at_ms: now - 210_000,
           tx_bytes: "2489760", rx_bytes: "927840",
-        },
-        live_peer2: {
-          peer_endpoint: "192.0.2.10:51820", local_bridge: false,
-          last_handshake_ms: now - 18_000, reported_at_ms: now,
-          tx_bytes: "928104", rx_bytes: "2489120",
         },
         address_peer1: "169.254.1.0", address_peer2: "169.254.1.1",
         mtu: 1420,
@@ -132,6 +129,63 @@ export function createMockApi() {
     l2tp_v2_tunnels: [],
     openvpn_tunnels: [],
   };
+  let meshId = 2, inviteId = 2, tunnelId = 2;
+  if (expanded) {
+    const names = ["edge-oslo", "edge-sydney", "branch-paris", "branch-toronto", "lab-spare"];
+    for (const [index, name] of names.entries()) {
+      inventory.nodes.push({ id: index + 4, name, created_at: stamp(),
+        last_seen: index === 4 ? null : new Date(now - index * 48_000).toISOString(),
+        ...(index === 4 ? {} : { client_version: "0.3.0-demo" }),
+        features: { wireguard: true, l2tp_v2: true, l2tp_v3: true, fec: index < 2, faketcp: index === 0,
+          ...(index < 2 ? { openvpn: { role: "client", fingerprint: demoPin(index + 4) } } : {}) } });
+    }
+    const full = meshId++, split = meshId++, empty = meshId++;
+    inventory.meshes.push(
+      { id: full, name: "Regional backbone", topology: "full", auto_wireguard: true, wireguard_family: "both", mtu: 1420, fec: false, faketcp: false },
+      { id: split, name: "Branch access", topology: "bipartite", auto_wireguard: true, wireguard_family: "ipv4", mtu: 1380, fec: false, faketcp: false },
+      { id: empty, name: "Staging (no members)", topology: "full", auto_wireguard: false, mtu: 0, fec: false, faketcp: false },
+    );
+    for (const id of [1, 2, 4, 5, 6, 7]) inventory.memberships.push({ mesh_id: full, node_id: id });
+    for (const [id, group] of [[4, "a"], [5, "a"], [3, "b"], [8, "b"]] as const) {
+      inventory.memberships.push({ mesh_id: split, node_id: id, group });
+    }
+    const addWireguard = (a: number, b: number, ipv6: boolean, mesh: number) => {
+      const id = tunnelId++;
+      const ready = mesh === full && id % 4 !== 0;
+      const endpoint = (node: number) => `${ipv6 ? `[2001:db8::${node}]` : `192.0.2.${node}`}:51820`;
+      inventory.tunnels.push({ id, node_id_peer1: a, node_id_peer2: b, ipv6, mtu: mesh === full ? 1420 : 1380,
+        endpoint_peer1: ready ? endpoint(a) : null, endpoint_peer2: ready ? endpoint(b) : null,
+        peer1_answered: ready ? "Answered" : "Unanswered", peer2_answered: ready ? "Answered" : "Unanswered",
+        address_peer1: `169.254.2.${id * 2}`, address_peer2: `169.254.2.${id * 2 + 1}`,
+        ...(ready ? { live_peer1: { peer_endpoint: endpoint(b), local_bridge: false, last_handshake_ms: now - 5_000,
+          reported_at_ms: now, tx_bytes: "8192", rx_bytes: "4096" } } : {}),
+        intents: [{ kind: "mesh", mesh_id: mesh }] });
+    };
+    for (const a of [1, 2, 4, 5, 6, 7]) for (const b of [1, 2, 4, 5, 6, 7]) {
+      if (a >= b) continue;
+      if (a === 1 && b === 2) inventory.tunnels[0].intents.push({ kind: "mesh", mesh_id: full });
+      else addWireguard(a, b, false, full);
+      addWireguard(a, b, true, full);
+    }
+    for (const a of [4, 5]) for (const b of [3, 8]) addWireguard(Math.min(a, b), Math.max(a, b), false, split);
+
+    const underlay = inventory.tunnels.find(t => t.node_id_peer1 === 1 && t.node_id_peer2 === 5 && !t.ipv6)!;
+    inventory.l2tp_tunnels.push({ id: tunnelId++, construction: "static", node_id_peer1: 1, node_id_peer2: 5,
+      endpoint_peer1: underlay.address_peer1!, endpoint_peer2: underlay.address_peer2!, udp_port_peer1: 51701, udp_port_peer2: 51702,
+      session_id_peer1: 101, session_id_peer2: 102, cookie_peer1: "0123456789abcdef", cookie_peer2: "fedcba9876543210",
+      mtu: 1300, security_mode: "wireguard", wireguard_tunnel_id: underlay.id });
+    inventory.l2tp_v2_tunnels.push({ id: tunnelId++, node_id_peer1: 2, node_id_peer2: 4,
+      endpoint_peer1: "198.51.100.20", endpoint_peer2: "192.0.2.4", udp_port_peer1: 1701, udp_port_peer2: 1701,
+      address_peer1: "169.254.3.0", address_peer2: "169.254.3.1", mtu: 1400, wireguard_tunnel_id: null });
+    inventory.openvpn_tunnels!.push(
+      { id: tunnelId++, listener_node_id: 2, dialer_node_id: 1, listener_bind: "[::]:51822", endpoint: "[2001:db8::20]:443",
+        device: "tun", listener_address: "169.254.3.2", dialer_address: "169.254.3.3", mtu: 1500,
+        listener_fingerprint: demoPin(2), dialer_fingerprint: demoPin(1) },
+      { id: tunnelId++, listener_node_id: 4, dialer_node_id: 5, listener_bind: null, endpoint: null,
+        device: "tun", listener_address: "169.254.3.4", dialer_address: "169.254.3.5", mtu: 1400,
+        listener_fingerprint: null, dialer_fingerprint: null, pending_endpoint: true, endpoint_ipv6: false, manual_auto: true },
+    );
+  }
   const sessions = new Map<string, number>();
   const streams = new Map<ServerResponse, string>();
   const revokeSession = (token: string) => {
@@ -169,8 +223,6 @@ export function createMockApi() {
     res.flushHeaders();
   };
   const receipts = new Map<string, Receipt>();
-  let meshId = 2,
-    inviteId = 2, tunnelId = 2;
   const state = { inventory, sessions, receipts };
   const node = (id: unknown) => {
     requireValue(positive(id));
@@ -236,7 +288,7 @@ export function createMockApi() {
           const pair = openvpnAddressPair(inventory);
           if (!pair) throw new Rejection(409, "Shared link-local pool exhausted");
           link = { id: tunnelId++, mtu, ipv6, node_id_peer1: a, node_id_peer2: b,
-            address_peer1: pair[0], address_peer2: pair[1], intents: [] };
+            address_peer1: pair[0], address_peer2: pair[1], peer1_answered: "Unanswered", peer2_answered: "Unanswered", intents: [] };
           inventory.tunnels.push(link);
         }
         if (link !== old) replacements.push({ old, link });

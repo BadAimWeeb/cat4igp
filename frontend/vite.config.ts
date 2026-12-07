@@ -12,7 +12,7 @@ export default defineConfig({
           name: "dev-mock-admin",
           apply: "serve",
           configureServer(server) {
-            const api = createMockApi();
+            const api = createMockApi({ expanded: true });
             server.middlewares.use(
               (req: Parameters<typeof api.handle>[0], res, next) => {
                 if (/^\/admin(?:\/|\?|$)/.test(req.url ?? ""))

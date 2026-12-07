@@ -194,7 +194,7 @@ impl DaemonMemory {
     /// Probes the executable once per process; re-validates local material each call.
     pub(super) fn openvpn_support(&self) -> Result<(Capability, Material<'_>), String> {
         let config = self.openvpn_config.as_ref()
-            .ok_or("OpenVPN is not configured; add an [openvpn] section")?;
+            .ok_or("OpenVPN is disabled in client configuration")?;
         let capability = self.openvpn_capability
             .get_or_init(|| openvpn::probe(std::env::var_os("PATH").as_deref()))
             .clone()?;

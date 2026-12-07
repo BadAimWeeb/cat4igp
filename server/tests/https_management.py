@@ -102,6 +102,8 @@ def certificates(tmp):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--browser", action="store_true", help="also run installed Firefox native BiDi UI assertions")
+    parser.add_argument("--browser-enrollment-bundle", action="store_true",
+                        help="run only the enrollment bundle UI against a fresh controller")
     args = parser.parse_args()
     binary = ROOT / "target/debug/cat4igp-server"
     dist = ROOT / "frontend/dist"
@@ -147,7 +149,8 @@ def main():
 
             def forward(self):
                 length = self.headers.get("Content-Length", "0")
-                if not length.isdecimal() or int(length) > 4096:
+                limit = 24 * 1024 if self.path == "/admin/enrollment-link" else 4096
+                if not length.isdecimal() or int(length) > limit:
                     self.send_error(413)
                     return
                 self.connection.settimeout(10)
@@ -200,7 +203,7 @@ def main():
             proxy.server_close()
             thread.join(timeout=10)
         cleanup.callback(close_proxy)
-        if args.browser:
+        if args.browser or args.browser_enrollment_bundle:
             class CrossSite(http.server.BaseHTTPRequestHandler):
                 def log_message(self, *_args):
                     pass
@@ -231,7 +234,7 @@ def main():
                     "audience": "browser", "active": "smoke", "keys": {"smoke": signing}})
         secret_file(tmp / "bootstrap.json", credentials)
         ports = []
-        for index in range(2):
+        for index in range(1 if args.browser_enrollment_bundle else 2):
             listen = port()
             ports.append(listen)
             # Do not inherit cluster/discovery/secret configuration or load repository .env.
@@ -257,6 +260,12 @@ def main():
                     threading.Event().wait(0.05)
 
         backend[0] = ports[0]
+        if args.browser_enrollment_bundle:
+            secret_file(tmp / "browser.json", {"origin": origin, "cross_origin": cross_origin,
+                        **credentials, "ca": str(tmp / "ca.pem")})
+            subprocess.run(["node", ROOT / "server/tests/browser_management.mjs", tmp / "browser.json",
+                            "--enrollment-bundle"], check=True, timeout=45)
+            return
         trusted = ssl.create_default_context(cafile=str(tmp / "ca.pem"))
         assert trusted.check_hostname and trusted.verify_mode == ssl.CERT_REQUIRED
         with socket.create_connection(("127.0.0.1", proxy.server_port), timeout=10) as sock:

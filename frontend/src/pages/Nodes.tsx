@@ -48,7 +48,7 @@ function lastSeen(value: string | null, now: number) {
   if (!value) return "Not observed";
   const timestamp = parseTimestamp(value);
   if (!Number.isFinite(timestamp)) return value;
-  const seconds = (timestamp - now) / 1000;
+  const seconds = Math.min(0, (timestamp - now) / 1000);
   const [scale, unit] = ageUnits.find(([scale]) => Math.abs(seconds) >= scale) ?? ageUnits[3];
   const absolute = new Date(timestamp).toISOString();
   return <time dateTime={absolute} title={absolute}>{relativeTime.format(Math.trunc(seconds / scale), unit)}</time>;
@@ -99,7 +99,7 @@ export function Nodes({
   useEffect(() => {
     if (!hasLastSeen) return;
     setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 5_000);
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
   }, [hasLastSeen]);
   return (

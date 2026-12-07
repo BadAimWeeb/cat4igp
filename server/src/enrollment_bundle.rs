@@ -1,16 +1,16 @@
 use cat4igp_shared::control::{CONTROL_PROTOCOL_VERSION, EnrollmentBundle};
-use diesel::{Connection, SqliteConnection};
+use diesel::{Connection, SqliteConnection, prelude::*};
 use libp2p::{PeerId, identity};
-use std::{env, ffi::OsString, io::{self, Read}, net::{IpAddr, SocketAddr}};
+use std::{env, ffi::{OsStr, OsString}, io::{self, Read}, net::{IpAddr, SocketAddr}};
 
-fn addresses(endpoints: &[OsString], peer: PeerId) -> Result<Vec<String>, String> {
+fn addresses(endpoints: &[impl AsRef<OsStr>], peer: PeerId) -> Result<Vec<String>, String> {
     if !(1..=16).contains(&endpoints.len()) {
         return Err("provide 1–16 endpoints as hostname:port, IPv4:port, or [IPv6]:port".into());
     }
     let mut result = Vec::with_capacity(endpoints.len());
     for (i, endpoint) in endpoints.iter().enumerate() {
         let invalid = || format!("invalid bootstrap endpoint #{}", i + 1);
-        let endpoint = endpoint.to_str().ok_or_else(invalid)?;
+        let endpoint = endpoint.as_ref().to_str().ok_or_else(invalid)?;
         let (kind, host, port) = if let Ok(addr) = endpoint.parse::<SocketAddr>() {
             let ip = addr.ip();
             if ip.is_unspecified() || ip.is_multicast() || ip == IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
@@ -42,6 +42,55 @@ fn addresses(endpoints: &[OsString], peer: PeerId) -> Result<Vec<String>, String
     Ok(result)
 }
 
+pub(super) fn valid_invitation_code(code: &str) -> bool {
+    (1..=256).contains(&code.len()) && !code.bytes().any(|b| b.is_ascii_control())
+}
+
+pub(super) fn invitation_is_live(
+    conn: &mut SqliteConnection,
+    code: &str,
+) -> diesel::QueryResult<bool> {
+    use crate::schema::{invites, mesh_groups};
+
+    let Some((expiry, used, max, mesh, group)) = invites::table
+        .filter(invites::code.eq(code))
+        .select((invites::expires_at, invites::used_count, invites::max_uses,
+            invites::override_join_mesh, invites::mesh_group))
+        .first::<(Option<chrono::NaiveDateTime>, i32, Option<i32>, Option<i32>, Option<String>)>(conn)
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if expiry.is_some_and(|expiry| expiry <= chrono::Utc::now().naive_utc())
+        || max.is_some_and(|max| used >= max)
+    {
+        return Ok(false);
+    }
+    let Some(mesh) = mesh.filter(|id| *id != 0) else { return Ok(group.is_none()); };
+    Ok(mesh_groups::table.find(mesh).select(mesh_groups::topology)
+        .first::<String>(conn).optional()?
+        .is_some_and(|topology| crate::db::valid_mesh_group(&topology, group.as_deref())))
+}
+
+pub(super) fn build(
+    endpoints: &[impl AsRef<OsStr>],
+    public: &identity::PublicKey,
+    network_id: &str,
+    private_network_key: &str,
+    invitation_code: String,
+) -> Result<EnrollmentBundle, String> {
+    let peer = public.to_peer_id();
+    Ok(EnrollmentBundle {
+        version: CONTROL_PROTOCOL_VERSION,
+        bootstrap_addresses: addresses(endpoints, peer)?,
+        controller_peer_id: peer.to_string(),
+        controller_signing_key: crate::hex_encode(&public.encode_protobuf()),
+        network_id: network_id.to_owned(),
+        private_network_key: private_network_key.to_owned(),
+        invitation_code,
+    })
+}
+
 pub(super) fn run(endpoints: &[OsString]) -> Result<(), String> {
     let database = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL must be set")?;
     if !std::path::Path::new(&database).is_file() { return Err("DATABASE_URL must point to an initialized controller database".into()); }
@@ -51,26 +100,16 @@ pub(super) fn run(endpoints: &[OsString]) -> Result<(), String> {
         .map_err(|_| format!("missing controller setting {name}; start the controller first"));
     let key = identity::Keypair::from_protobuf_encoding(&crate::hex_decode(&setting(&mut conn, "control_private_key")?)?)
         .map_err(|_| "stored controller identity is invalid")?;
-    let public = key.public();
-    let peer = public.to_peer_id();
-    let bootstrap_addresses = addresses(endpoints, peer)?;
     let private_network_key = env::var("CONTROL_PRIVATE_NETWORK_KEY").map_err(|_| "CONTROL_PRIVATE_NETWORK_KEY must be set")?;
     private_network_key.parse::<libp2p::pnet::PreSharedKey>().map_err(|_| "invalid CONTROL_PRIVATE_NETWORK_KEY")?;
     let mut invitation = String::new();
     io::stdin().take(259).read_to_string(&mut invitation).map_err(|_| "cannot read invitation code from stdin")?;
     let invitation_code = invitation.trim_end_matches(['\r', '\n']);
-    if invitation_code.is_empty() || invitation_code.len() > 256 || invitation_code.bytes().any(|b| b.is_ascii_control()) {
+    if !valid_invitation_code(invitation_code) {
         return Err("provide one invitation code on stdin (1–256 bytes)".into());
     }
-    let bundle = EnrollmentBundle {
-        version: CONTROL_PROTOCOL_VERSION,
-        bootstrap_addresses,
-        controller_peer_id: peer.to_string(),
-        controller_signing_key: crate::hex_encode(&public.encode_protobuf()),
-        network_id: setting(&mut conn, "control_network_id")?,
-        private_network_key,
-        invitation_code: invitation_code.to_owned(),
-    };
+    let bundle = build(endpoints, &key.public(), &setting(&mut conn, "control_network_id")?,
+        &private_network_key, invitation_code.to_owned())?;
     serde_json::to_writer_pretty(io::stdout().lock(), &bundle).map_err(|e| e.to_string())?;
     println!();
     Ok(())

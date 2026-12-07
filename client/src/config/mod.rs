@@ -100,7 +100,7 @@ struct ClientConfigInput {
     control_network_id: String,
     #[serde(default)]
     control_relay: Option<ControlRelay>,
-    #[serde(default)]
+    #[serde(default = "managed_openvpn")]
     openvpn: Option<OpenvpnConfig>,
     #[serde(default, rename = "control_bootstrap_addresses", deserialize_with = "reject_legacy_control_config")]
     _control_bootstrap_addresses: (),
@@ -143,15 +143,22 @@ impl<'de> Deserialize<'de> for ClientConfig {
     }
 }
 
-/// With neither path set, use a client-generated identity under `data_dir`. Peers pin
-/// the certificate's SHA-256 (`cat4igp-client openvpn-fingerprint`).
+/// With neither path set, use a client-generated identity under `data_dir`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OpenvpnConfig {
+    #[serde(default = "openvpn_enabled")]
+    pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_key: Option<PathBuf>,
+}
+
+fn openvpn_enabled() -> bool { true }
+
+fn managed_openvpn() -> Option<OpenvpnConfig> {
+    Some(OpenvpnConfig { enabled: true, certificate: None, private_key: None })
 }
 
 impl OpenvpnConfig {
@@ -228,7 +235,7 @@ impl Default for ClientConfig {
             public_hostname_ipv6: None,
             control_relay: None,
             control_network_id: default_control_network_id(),
-            openvpn: None,
+            openvpn: managed_openvpn(),
         }
     }
 }

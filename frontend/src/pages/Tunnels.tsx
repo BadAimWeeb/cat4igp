@@ -208,6 +208,20 @@ function WireGuardUnderlayField({ data, nodeName, disabled, value, onChange }: {
   </TextField>;
 }
 
+const wireguardAnswerLabels = {
+  Answered: "Answered",
+  Unanswered: "Awaiting answer",
+  RejectedGeneric: "Rejected",
+  RejectedNoIpStack: "Rejected: required IP stack unavailable",
+  RejectedFakeTCPNotSupported: "Rejected: FakeTCP unsupported",
+  Unknown: "Answer unknown",
+};
+
+function WireguardAnswer({ answer = "Unknown" }: { answer?: Inventory["tunnels"][number]["peer1_answered"] }) {
+  return <Chip size="small" variant="outlined" label={wireguardAnswerLabels[answer]}
+    color={answer.startsWith("Rejected") ? "error" : "default"} />;
+}
+
 function LiveWireguardPeer({ name, report, now }: {
   name: string;
   report: Inventory["tunnels"][number]["live_peer1"];
@@ -306,10 +320,12 @@ export function Tunnels({
                     <div>
                       {nodeName(t.node_id_peer1)}:{" "}
                       {t.endpoint_peer1 || "Not available"}
+                      <div><WireguardAnswer answer={t.peer1_answered} /></div>
                     </div>
                     <div>
                       {nodeName(t.node_id_peer2)}:{" "}
                       {t.endpoint_peer2 || "Not available"}
+                      <div><WireguardAnswer answer={t.peer2_answered} /></div>
                     </div>
                   </TableCell>
                   <TableCell>

@@ -478,7 +478,9 @@ dependencies = [
 name = "cat4igp-client"
 version = "0.3.0"
 dependencies = [
+ "aes-gcm",
  "base32",
+ "base64 0.22.1",
  "blake2",
  "cat4igp-libfec",
  "cat4igp-shared",

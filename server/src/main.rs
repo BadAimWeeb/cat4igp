@@ -77,6 +77,17 @@ pub(crate) enum DatabaseJob {
         group: Option<cat4igp_shared::rest::operator::MeshGroup>,
         reply: tokio::sync::oneshot::Sender<Result<Result<String, String>, diesel::result::Error>>,
     },
+    EnrollmentBundle {
+        invitation_code: String,
+        endpoints: Vec<String>,
+        reply: tokio::sync::oneshot::Sender<Result<cat4igp_shared::control::EnrollmentBundle, EnrollmentBundleError>>,
+    },
+}
+
+pub(crate) enum EnrollmentBundleError {
+    InactiveInvitation,
+    InvalidEndpoints(String),
+    Unavailable,
 }
 
 type ControlCompletion = (
@@ -246,7 +257,10 @@ fn control_response(
                 }
                 Ok(snapshots)
             }) {
-                Ok(snapshots) => (cat4igp_shared::control::ControlResponse::Features(cat4igp_shared::control::FeatureSupport::server()), snapshots),
+                Ok(snapshots) => {
+                    use cat4igp_shared::control::{ControlResponse, ControllerFeatures, FeatureSupport};
+                    (ControlResponse::Features(ControllerFeatures::new(FeatureSupport::server(), env!("CARGO_PKG_VERSION"))), snapshots)
+                }
                 Err(error) => (cat4igp_shared::control::ControlResponse::Rejected(error.to_string()), Vec::new()),
             }
         }
@@ -454,9 +468,9 @@ async fn run_control_plane(
     let listen_address = env::var("CONTROL_BIND_MULTIADDR")?;
     let keypair = control_keypair()?;
     let network_id = control_network_id()?;
-    let private_network_key: PreSharedKey = env::var("CONTROL_PRIVATE_NETWORK_KEY")
-        .map_err(|_| "CONTROL_PRIVATE_NETWORK_KEY must contain a libp2p PSK key file")?
-        .parse()
+    let private_network_key_text = env::var("CONTROL_PRIVATE_NETWORK_KEY")
+        .map_err(|_| "CONTROL_PRIVATE_NETWORK_KEY must contain a libp2p PSK key file")?;
+    let private_network_key: PreSharedKey = private_network_key_text.parse()
         .map_err(|_| "CONTROL_PRIVATE_NETWORK_KEY is invalid")?;
     eprintln!(
         "[control] controller peer id: {}",
@@ -496,6 +510,7 @@ async fn run_control_plane(
             completed,
             worker_key,
             worker_network,
+            private_network_key_text,
             inventory_events,
         );
     });
@@ -553,6 +568,7 @@ fn database_worker(
     completed: tokio::sync::mpsc::Sender<ControlCompletion>,
     worker_key: identity::Keypair,
     worker_network: String,
+    private_network_key: String,
     inventory_events: tokio::sync::watch::Sender<()>,
 ) -> diesel::SqliteConnection {
     while let Some(job) = work.blocking_recv() {
@@ -576,6 +592,17 @@ fn database_worker(
                     }
                 };
                 if changes_inventory && result.is_ok() { inventory_events.send_replace(()); }
+                let _ = reply.send(result);
+                continue;
+            }
+            DatabaseJob::EnrollmentBundle { invitation_code, endpoints, reply } => {
+                let result = match conn.transaction(|conn| enrollment_bundle::invitation_is_live(conn, &invitation_code)) {
+                    Ok(true) => enrollment_bundle::build(&endpoints, &worker_key.public(),
+                        &worker_network, &private_network_key, invitation_code)
+                        .map_err(EnrollmentBundleError::InvalidEndpoints),
+                    Ok(false) => Err(EnrollmentBundleError::InactiveInvitation),
+                    Err(_) => Err(EnrollmentBundleError::Unavailable),
+                };
                 let _ = reply.send(result);
                 continue;
             }

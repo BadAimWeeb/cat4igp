@@ -1,24 +1,26 @@
 mod config;
 mod daemon;
+mod enrollment_link;
 mod interface;
 mod network;
 mod tunnel;
 
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 use daemon::client::DaemonClient;
 use daemon::protocol::DaemonRequest;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "cat4igp-client")]
-#[command(about = "cat4igp client daemon and CLI", long_about = None)]
+#[command(about = "cat4igp client daemon and CLI", long_about = None, arg_required_else_help = true)]
 struct Cli {
     /// Configuration file path
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Option<Commands>,
+    command: Commands,
 }
 
 #[derive(Subcommand)]
@@ -30,14 +32,25 @@ enum Commands {
         config: Option<PathBuf>,
     },
 
-    /// Register using a sensitive JSON bundle received over a trusted channel
+    /// Register using an enrollment bundle or resume pending enrollment
+    #[command(group(ArgGroup::new("source").required(true).args(["bundle", "url", "resume"])))]
     RegisterBundle {
+        /// Read a sensitive JSON bundle from a local file
         #[arg(long, value_name = "FILE")]
-        bundle: PathBuf,
+        bundle: Option<PathBuf>,
+        /// Retrieve an encrypted HTTPS bundle link (use - to read the link from stdin)
+        #[arg(long, value_name = "URL")]
+        url: Option<OsString>,
+        /// Retry enrollment with the pending bundle already saved by the daemon
+        #[arg(long)]
+        resume: bool,
     },
 
-    /// Daemon control commands
+    /// Show enrollment, snapshot health, and tunnel progress
     Status,
+
+    /// Export a redacted diagnostic report as JSON on stdout
+    Diagnostics,
 
     /// Gracefully stop the daemon
     Stop,
@@ -64,10 +77,6 @@ enum Commands {
         json: bool,
     },
 
-    /// Provision the configured OpenVPN identity if needed and print its SHA-256 pin
-    #[cfg(target_os = "linux")]
-    OpenvpnFingerprint,
-
     /// Detect public IP
     PublicIp {
         /// IP family (ipv4, ipv6, or both)
@@ -89,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| PathBuf::from("/etc/cat4igp/client.toml"));
 
     match cli.command {
-        Some(Commands::Daemon { config: cmd_config }) => {
+        Commands::Daemon { config: cmd_config } => {
             let config_path = cmd_config.unwrap_or(config_path);
             let client_config = if config_path.exists() {
                 config::ClientConfig::from_file(&config_path)?
@@ -101,14 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             start_daemon(client_config, config_path).await?;
         }
 
-        #[cfg(target_os = "linux")]
-        Some(Commands::OpenvpnFingerprint) => {
-            let client_config = config::ClientConfig::from_file(&config_path)?;
-            let openvpn = client_config.openvpn.ok_or("no [openvpn] section in client configuration")?;
-            println!("{}", tunnel::openvpn::identity::provision(&openvpn, &client_config.data_dir)?.pin);
-        }
-
-        Some(Commands::RegisterBundle { bundle }) => {
+        Commands::RegisterBundle { bundle, url, resume } => {
             let client_config = if config_path.exists() {
                 config::ClientConfig::from_file(&config_path)?
             } else {
@@ -117,13 +119,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let client = DaemonClient::new(&client_config.daemon_socket, &client_config.data_dir)?;
 
-            use std::io::Read;
-            let mut contents = String::new();
-            std::fs::File::open(bundle)?
-                .take(16 * 1024 + 1)
-                .read_to_string(&mut contents)?;
-            config::ServerConfig::from_bundle(&contents)?;
-            let request = DaemonRequest::RegisterBundle { bundle: contents };
+            let request = if resume {
+                DaemonRequest::ResumeEnrollment
+            } else {
+                let contents = if let Some(bundle) = bundle {
+                    use std::io::Read;
+                    let mut contents = String::new();
+                    std::fs::File::open(bundle)?
+                        .take(16 * 1024 + 1)
+                        .read_to_string(&mut contents)?;
+                    contents
+                } else {
+                    match client.send_request(DaemonRequest::Status).await? {
+                        daemon::protocol::DaemonResponse::Status { enrolled: Some(true), .. } =>
+                            return Err("Already enrolled; the enrollment link was not redeemed".into()),
+                        daemon::protocol::DaemonResponse::Status { running: true, .. } => {},
+                        _ => return Err("Daemon is not ready; the enrollment link was not redeemed".into()),
+                    }
+                    enrollment_link::retrieve(url.expect("clap requires an enrollment source")).await?
+                };
+                config::ServerConfig::from_bundle(&contents)?;
+                DaemonRequest::RegisterBundle { bundle: contents }
+            };
 
             match client.send_request(request).await? {
                 daemon::protocol::DaemonResponse::Ok(msg) => {
@@ -140,7 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Some(command @ (Commands::Status | Commands::Stop)) => {
+        command @ (Commands::Status | Commands::Diagnostics | Commands::Stop) => {
             let client_config = if config_path.exists() {
                 config::ClientConfig::from_file(&config_path)?
             } else {
@@ -149,10 +166,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let client = DaemonClient::new(&client_config.daemon_socket, &client_config.data_dir)?;
 
-            let request = if matches!(command, Commands::Stop) {
-                DaemonRequest::Shutdown
-            } else {
-                DaemonRequest::Status
+            let request = match command {
+                Commands::Stop => DaemonRequest::Shutdown,
+                Commands::Diagnostics => DaemonRequest::Diagnostics,
+                _ => DaemonRequest::Status,
             };
             match client.send_request(request).await? {
                 daemon::protocol::DaemonResponse::Ok(message) => {
@@ -163,6 +180,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     server_configured,
                     node_key_present,
                     controller_snapshot_age_seconds,
+                    enrolled,
+                    tunnel_progress,
                     message,
                 } => {
                     println!("Daemon Status:");
@@ -179,9 +198,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Some(age) => println!("  Controller Snapshot Age Seconds: {age}"),
                         None => println!("  Controller Snapshot Age Seconds: Unknown"),
                     }
+                    println!("  Enrollment: {}", match enrolled {
+                        Some(true) => "Enrolled",
+                        Some(false) => "Not enrolled",
+                        None => "Unknown",
+                    });
+                    if let Some(progress) = tunnel_progress {
+                        progress.print_status();
+                    } else {
+                        println!("  WireGuard proposal progress: Unknown (no progress data from the daemon)");
+                    }
                     if let Some(msg) = message {
                         println!("  Message: {}", msg);
                     }
+                }
+                report @ daemon::protocol::DaemonResponse::Diagnostics { .. } => {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
                 }
                 daemon::protocol::DaemonResponse::Error(e) => {
                     eprintln!("✗ Error: {}", e);
@@ -194,7 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Some(Commands::GenConfig { output, json }) => {
+        Commands::GenConfig { output, json } => {
             let default_config = config::ClientConfig::default();
             if json {
                 let content = default_config.to_json()?;
@@ -206,10 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Some(Commands::ShowConfig {
-            config: cmd_config,
-            json,
-        }) => {
+        Commands::ShowConfig { config: cmd_config, json } => {
             let config_path = cmd_config.unwrap_or(config_path);
             let client_config = if config_path.exists() {
                 config::ClientConfig::from_file(&config_path)?
@@ -224,7 +253,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Some(Commands::PublicIp { family, nat }) => {
+        Commands::PublicIp { family, nat } => {
             let mut detector = network::public_ip::PublicIpDetector::new();
 
             // Initialize detector by fetching STUN server lists
@@ -292,17 +321,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-        }
-
-        None => {
-            // Default to daemon mode
-            let client_config = if config_path.exists() {
-                config::ClientConfig::from_file(&config_path)?
-            } else {
-                config::ClientConfig::default()
-            };
-
-            start_daemon(client_config, config_path).await?;
         }
     }
 

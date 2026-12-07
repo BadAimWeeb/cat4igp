@@ -98,7 +98,7 @@ async fn invalid_enrollment_fields_do_not_commit_identity() {
 pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
     F: std::future::Future<Output = Result<(), String>> + Send,
 >(
-    ipc: impl Fn(std::path::PathBuf, String) -> F + Copy + Send + 'static,
+    ipc: impl Fn(std::path::PathBuf, Option<String>) -> F + Copy + Send + 'static,
     secret: impl Fn(&std::path::Path) -> String,
 ) {
     use std::os::unix::{
@@ -216,7 +216,7 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
                         ControlRequest::Enroll(request) => request,
                         request => {
                             let response = match request {
-                                ControlRequest::Features(_) => ControlResponse::Features(FeatureSupport::default()),
+                                ControlRequest::Features(_) => ControlResponse::Features(cat4igp_shared::control::ControllerFeatures::default()),
                                 ControlRequest::Snapshot => {
                                     let issued = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
                                     let snapshot = TopologySnapshot { node_id: 42, revision: 7, tunnels: vec![], l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![], l2tp_availability: None, openvpn_tunnels: Vec::new() };
@@ -274,7 +274,7 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
         let (mut first, _) = child(directory.path(), "original-name").await;
         let first_bundle = bundle.clone();
         let first_directory = directory.path().to_path_buf();
-        let attempt = tokio::spawn(async move { ipc(first_directory, first_bundle).await });
+        let attempt = tokio::spawn(async move { ipc(first_directory, Some(first_bundle)).await });
         waiting.await.unwrap();
         let before = crate::config::ServerConfig::load(directory.path()).unwrap();
         assert!(before.control_node_id.is_none());
@@ -303,13 +303,13 @@ pub(crate) async fn ipc_process_kill_retries_durable_wire_result<
         assert!(
             ipc(
                 directory.path().to_path_buf(),
-                bundle.replace("one-use-invite", "changed-invite")
+                Some(bundle.replace("one-use-invite", "changed-invite"))
             )
             .await
             .unwrap_err()
             .contains("Pending registration differs")
         );
-        ipc(directory.path().to_path_buf(), bundle).await.unwrap();
+        ipc(directory.path().to_path_buf(), None).await.unwrap();
         replay.await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), synced).await.expect("snapshot before periodic poll").unwrap();
         let after = crate::config::ServerConfig::load(directory.path()).unwrap();

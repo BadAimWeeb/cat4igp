@@ -39,12 +39,17 @@ type WireguardLive = {
   rx_bytes: string;
   tx_bytes: string;
 };
+const wireguardAnswers = ["Unanswered", "Answered", "RejectedGeneric", "RejectedNoIpStack", "RejectedFakeTCPNotSupported", "Unknown"] as const;
+type WireguardAnswer = typeof wireguardAnswers[number];
+
 type Tunnel = {
   id: number;
   node_id_peer1: number;
   node_id_peer2: number;
   endpoint_peer1?: string | null;
   endpoint_peer2?: string | null;
+  peer1_answered?: WireguardAnswer;
+  peer2_answered?: WireguardAnswer;
   live_peer1?: WireguardLive;
   live_peer2?: WireguardLive;
   address_peer1?: string | null;
@@ -219,6 +224,8 @@ export function inventoryFrom(value: unknown): Inventory {
         integer(r.node_id_peer2) &&
         (r.endpoint_peer1 === undefined || nullableText(r.endpoint_peer1)) &&
         (r.endpoint_peer2 === undefined || nullableText(r.endpoint_peer2)) &&
+        (r.peer1_answered === undefined || wireguardAnswers.some(answer => answer === r.peer1_answered)) &&
+        (r.peer2_answered === undefined || wireguardAnswers.some(answer => answer === r.peer2_answered)) &&
         liveReport(r.live_peer1) && liveReport(r.live_peer2) &&
         (r.address_peer1 === undefined || nullableText(r.address_peer1)) &&
         (r.address_peer2 === undefined || nullableText(r.address_peer2)) &&
