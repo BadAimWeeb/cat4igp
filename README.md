@@ -78,10 +78,10 @@ curl -fsS "$base/keys/cat4igp-alpine.rsa.pub" -o cat4igp-alpine.rsa.pub &&
 Add `https://c4i-repo.badaimweeb.me/alpine/v3.24` once to
 `/etc/apk/repositories`, then run `apk update && apk add cat4igp-client`.
 
-#### OpenWrt 25.12.5
+#### OpenWrt 25.12.x
 
-Use only on matching firmware: x86/64 (`x86_64`) or armsr/armv8
-(`aarch64_generic`). Unlike Alpine, OpenWrt needs the full index URL.
+For x86/64 (`x86_64`) or armsr/armv8 (`aarch64_generic`). Keep your firmware's
+own repositories enabled for `kmod-wireguard`. OpenWrt needs the full index URL.
 
 ```sh
 curl -fsS "$base/keys/cat4igp-openwrt.pem.pub" -o cat4igp-openwrt.pem.pub &&
@@ -93,7 +93,7 @@ curl -fsS "$base/keys/cat4igp-openwrt.pem.pub" -o cat4igp-openwrt.pem.pub &&
 arch=$(apk --print-arch)
 case "$arch" in
   x86_64|aarch64_generic)
-    printf '%s/openwrt/25.12.5/%s/packages.adb\n' "$base" "$arch" \
+    printf '%s/openwrt/25.12.x/%s/packages.adb\n' "$base" "$arch" \
       > /etc/apk/repositories.d/cat4igp.list &&
       apk update && apk add cat4igp-client ;;
   *) printf 'Unsupported OpenWrt architecture: %s\n' "$arch" >&2; false ;;

@@ -33,11 +33,11 @@ SigLevel = Required
 Server = https://c4i-repo.badaimweeb.me/arch/$arch</code></pre>
     <pre><code>pacman -Syu cat4igp/cat4igp-client</code></pre>
 
-    <h2>OpenWrt 25.12.5</h2>
+    <h2>OpenWrt 25.12.x</h2>
     <p>Save the verified <a href="keys/cat4igp-openwrt.pem.pub">OpenWrt key</a> in <code>/etc/apk/keys/</code> under its original name. Put the URL matching your firmware target in <code>/etc/apk/repositories.d/cat4igp.list</code>:</p>
     <ul>
-      <li>x86/64: <a href="openwrt/25.12.5/x86_64/packages.adb"><code>https://c4i-repo.badaimweeb.me/openwrt/25.12.5/x86_64/packages.adb</code></a></li>
-      <li>armsr/armv8: <a href="openwrt/25.12.5/aarch64_generic/packages.adb"><code>https://c4i-repo.badaimweeb.me/openwrt/25.12.5/aarch64_generic/packages.adb</code></a></li>
+      <li>x86/64: <a href="openwrt/25.12.x/x86_64/packages.adb"><code>https://c4i-repo.badaimweeb.me/openwrt/25.12.x/x86_64/packages.adb</code></a></li>
+      <li>armsr/armv8: <a href="openwrt/25.12.x/aarch64_generic/packages.adb"><code>https://c4i-repo.badaimweeb.me/openwrt/25.12.x/aarch64_generic/packages.adb</code></a></li>
     </ul>
     <pre><code>apk update &amp;&amp; apk add cat4igp-client</code></pre>
 

@@ -102,12 +102,23 @@ for arch in x86_64 aarch64; do
     apkarch=$arch
     [[ $arch != aarch64 ]] || apkarch=aarch64_generic
     artifact "openwrt-$arch" .apk
-    copy_package "$site/openwrt/25.12.5/$apkarch"
+    series="$site/openwrt/25.12.x/$apkarch"
+    legacy="$site/openwrt/25.12.5/$apkarch"
+    mkdir -p "$series" "$legacy"
+    for previous in "$legacy"/*.apk; do
+        destination="$series/${previous##*/}"
+        if [[ -e $destination ]]; then cmp "$previous" "$destination";
+        else install -m644 "$previous" "$destination"; fi
+    done
+    copy_package "$series"
     docker run --rm --network none --user "$(id -u):$(id -g)" -v "${output%/*}:/feed" -v "$work:/keys:ro" -w /feed -e "PACKAGE=${output##*/}" \
         alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf sh -ec '
         apk adbsign --allow-untrusted --reset-signatures --sign-key /keys/openwrt.pem "$PACKAGE"
         apk mkndx --keys-dir /keys/trusted --sign-key /keys/openwrt.pem --output packages.adb ./*.apk
     '
+    # Keep existing 25.12.5 installations updating with the same signed files.
+    # Historical APKs are already present in the legacy directory.
+    install -m644 "$output" "${output%/*}/packages.adb" "$legacy/"
 done
 
 artifact arch-x86_64 .pkg.tar.zst

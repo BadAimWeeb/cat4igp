@@ -266,6 +266,8 @@ case $DISTRO in
     openwrt)
         # The SDK already supplies the target C toolchain. Use upstream Rust
         # binaries instead of rebuilding rustc/LLVM through rust/host.
+        # Build with a pinned SDK; the userspace APK uses the firmware's own
+        # kmod-wireguard, so the signed feed is shared across 25.12.x patches.
         curl -fL --retry 3 https://sh.rustup.rs -o rustup.sh
         sh rustup.sh -y --profile minimal --default-toolchain 1.94.0
         export RUSTUP_TOOLCHAIN=1.94.0
@@ -275,8 +277,17 @@ case $DISTRO in
             aarch64) target=armsr/armv8; name=armsr-armv8; checksum=1b0316604a3e820b2b008a1baff3f9dac6716af942bef800930e58c7de98c98b ;;
         esac
         sdk="openwrt-sdk-25.12.5-${name}_gcc-14.3.0_musl.Linux-x86_64"
-        curl -fL --retry 3 "https://downloads.openwrt.org/releases/25.12.5/targets/$target/$sdk.tar.zst" -o sdk.tar.zst
-        printf '%s  sdk.tar.zst\n' "$checksum" | sha256sum -c -
+        sdk_path="releases/25.12.5/targets/$target/$sdk.tar.zst"
+        downloaded=false
+        for origin in https://downloads.openwrt.org https://mirror-03.infra.openwrt.org https://mirrors.cicku.me/openwrt; do
+            if curl --http1.1 -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 45 \
+                --max-time 360 "$origin/$sdk_path" -o sdk.tar.zst &&
+                printf '%s  sdk.tar.zst\n' "$checksum" | sha256sum -c -; then
+                downloaded=true
+                break
+            fi
+        done
+        [[ $downloaded == true ]] || { echo 'Unable to download the verified OpenWrt SDK' >&2; exit 1; }
         tar --zstd -xf sdk.tar.zst
         cd "$sdk"
         printf '%s\n' 'src-git packages https://git.openwrt.org/feed/packages.git^5caa62e0bc9f7fb9b0c12a23267bceb7724214dd' > feeds.conf
