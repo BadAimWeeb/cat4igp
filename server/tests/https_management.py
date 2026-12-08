@@ -268,7 +268,7 @@ def main():
             secret_file(tmp / "browser.json", {"origin": origin, "cross_origin": cross_origin,
                         **credentials, "ca": str(tmp / "ca.pem"), "enrollment_endpoints": "prefill.example:9443\n[2001:db8::42]:9000"})
             subprocess.run(["node", ROOT / "server/tests/browser_management.mjs", tmp / "browser.json",
-                            "--enrollment-bundle"], check=True, timeout=45)
+                            "--enrollment-bundle"], check=True, timeout=90)
             return
         trusted = ssl.create_default_context(cafile=str(tmp / "ca.pem"))
         assert trusted.check_hostname and trusted.verify_mode == ssl.CERT_REQUIRED

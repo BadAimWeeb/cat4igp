@@ -27,16 +27,25 @@ async function command(method, params = {}) {
 try {
   execFileSync('certutil', ['-N', '--empty-password', '-d', `sql:${profile}`], { stdio: 'ignore' });
   execFileSync('certutil', ['-A', '-d', `sql:${profile}`, '-n', 'cat4igp test CA', '-t', 'C,,', '-i', config.ca], { stdio: 'ignore' });
-  child = spawn('firefox', ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', '0'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  child = spawn('firefox', ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', '0', 'about:blank'], { stdio: ['ignore', 'pipe', 'pipe'] });
   const exited = once(child, 'exit');
   const address = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(Error('Firefox startup timeout')), 15000);
-    child.on('error', reject);
-    child.once('exit', () => { clearTimeout(timer); reject(Error('Firefox exited during startup')); });
-    child.stderr.on('data', bytes => {
-      const match = bytes.toString().match(/WebDriver BiDi listening on (ws:\/\/\S+)/);
-      if (match) { clearTimeout(timer); resolve(match[1]); }
-    });
+    const recent = { stdout: '', stderr: '' };
+    const fail = message => {
+      clearTimeout(timer);
+      reject(Error(`${message}\n${recent.stderr}\n${recent.stdout}`));
+    };
+    const timer = setTimeout(() => fail('Firefox startup timeout'), 45000);
+    child.once('error', error => fail(`Firefox startup failed: ${error.message}`));
+    child.once('exit', (code, signal) => fail(`Firefox exited during startup (${code ?? signal})`));
+    for (const name of ['stdout', 'stderr']) {
+      child[name].setEncoding('utf8');
+      child[name].on('data', text => {
+        recent[name] = (recent[name] + text).slice(-8192);
+        const match = recent[name].match(/WebDriver BiDi listening on (ws:\/\/\S+)\s/);
+        if (match) { clearTimeout(timer); resolve(match[1]); }
+      });
+    }
   });
   ws = new WebSocket(`${address}/session`);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(Error('BiDi connection failed')); });
