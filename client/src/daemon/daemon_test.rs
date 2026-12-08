@@ -752,6 +752,83 @@ async fn ignored_stale_push_does_not_prove_controller_contact() {
     assert!(matches!(daemon.handle_status().await, DaemonResponse::Status { controller_snapshot_age_seconds: None, .. }));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires an isolated network namespace and CAP_NET_ADMIN"]
+async fn controller_failure_preserves_kernel_inventory_until_verified_removal() {
+    fn links() -> Vec<(String, u64)> {
+        let output = std::process::Command::new("ip").args(["-j", "link", "show", "type", "wireguard"]).output().unwrap();
+        assert!(output.status.success());
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        rows.into_iter().map(|row| (row["ifname"].as_str().unwrap().into(), row["ifindex"].as_u64().unwrap())).collect()
+    }
+
+    let directory = TempDir::new().unwrap();
+    let daemon = Daemon::new(ClientConfig {
+        data_dir: directory.path().to_path_buf(), openvpn: None, ..Default::default()
+    }).await.unwrap();
+    let mut config = ServerConfig::new(String::new(), String::new());
+    let authority = libp2p::identity::Keypair::generate_ed25519();
+    let peer = authority.public().to_peer_id();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    config.controller_peer_id = Some(peer.to_string());
+    config.controller_signing_key = Some(authority.public().encode_protobuf().iter().map(|byte| format!("{byte:02x}")).collect());
+    config.controller_encryption_key = Some("13".repeat(32));
+    config.control_private_network_key = Some(format!("/key/swarm/psk/1.0.0/\n/base16/\n{}", "12".repeat(32)));
+    config.control_bootstrap_addresses = vec![format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}")];
+    config.control_node_id = Some(7);
+    config.ensure_control_keypair().unwrap();
+    let recipient = config.ensure_control_encryption_key().unwrap();
+    config.ensure_wireguard_keypair().unwrap();
+    topology_cache::initialize_journal(directory.path(), &config).unwrap();
+    config.revision_journal = true;
+    *daemon.server_config.lock().await = Some(config.clone());
+
+    let tunnels = (1..=2).map(|id| cat4igp_shared::control::WireguardTunnelInfo {
+        tunnel_id: id, peer_node_id: id + 1, public_key: wireguard_control::Key::generate_private().get_public().to_base64(),
+        preferred_port: 0, remote_endpoint: Some(format!("127.0.0.1:{}", 52000 + id)), local_address: None,
+        local_answered: WireguardAnswered::Answered, remote_response: WireguardAnswered::Answered,
+        mtu: 1420, endpoint_ipv6: false, fec: false, faketcp: false, created_at: 0, updated_at: 0,
+        refresh_mode: Default::default(), refresh: Default::default(),
+    }).collect();
+    let snapshot = TopologySnapshot {
+        node_id: 7, revision: 1, tunnels, l2tp_tunnels: vec![], l2tp_v2_tunnels: vec![],
+        l2tp_availability: None, openvpn_tunnels: vec![],
+    };
+    topology_cache::save(directory.path(), &config, &snapshot, &Default::default()).unwrap();
+    daemon.restore_cached_topology().await.unwrap();
+    let initial = links();
+    assert_eq!(initial.len(), 2);
+
+    // Simulate the interruption window between persisting and applying topology.
+    let empty = TopologySnapshot { revision: 2, tunnels: vec![], ..snapshot };
+    config.topology_revision = 1;
+    topology_cache::save(directory.path(), &config, &empty, &Default::default()).unwrap();
+
+    // The controller TCP port exists but never answers the authenticated RPC.
+    let failure = daemon.sync_control_snapshot().await.unwrap_err();
+    let cause = failure.to_ascii_lowercase();
+    assert!(cause.contains("timed out") || cause.contains("timeout"), "{failure}");
+    daemon.handle_control_sync_failure(failure).await;
+    drop(listener);
+    assert_eq!(links(), initial);
+    let failure = daemon.sync_control_snapshot().await.unwrap_err();
+    daemon.handle_control_sync_failure(failure).await;
+    assert_eq!(links(), initial);
+
+    // The verified push path still applies an authenticated removal.
+    let now = chrono::Utc::now().timestamp_millis();
+    let envelope = cat4igp_shared::control::seal_topology_snapshot(&authority, &recipient, MessageMeta {
+        message_id: "a1".repeat(16), network_id: config.control_network_id.clone(),
+        recipient_node_id: 7, issued_at_ms: now, expires_at_ms: now + 60_000, topology_revision: empty.revision,
+    }, &empty).unwrap();
+    let verified = cat4igp_shared::control::open_topology_snapshot(config.controller_signing_key.as_deref().unwrap(),
+        config.control_encryption_private_key.as_deref().unwrap(), &config.control_network_id, 7, now, &envelope).unwrap();
+    daemon.apply_pushed_snapshot(verified).await.unwrap();
+    assert!(links().is_empty());
+}
+
 
 #[tokio::test]
 async fn test_auth_failure() {

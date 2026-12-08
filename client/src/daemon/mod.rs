@@ -40,7 +40,9 @@ pub struct Daemon {
     server_config: Arc<Mutex<Option<ServerConfig>>>,
     secret: SharedSecret,
     memory: Arc<daemon_memory::DaemonMemory>,
-    control_sync: Arc<Mutex<()>>,
+    // True after successful cached startup or acceptance of a live topology.
+    // Held across all topology work so outage fallback cannot race a live update.
+    control_sync: Arc<Mutex<bool>>,
     control_wake: Arc<tokio::sync::Notify>,
     control_plane: Arc<std::sync::Mutex<Option<control::ControlPlane>>>,
     refresh_state: Arc<Mutex<refresh::Store>>,
@@ -177,7 +179,7 @@ impl Daemon {
             server_config: Arc::new(Mutex::new(server_config)),
             secret,
             memory: Arc::new(daemon_memory::DaemonMemory::new(cfg_clone)),
-            control_sync: Arc::new(Mutex::new(())),
+            control_sync: Arc::new(Mutex::new(false)),
             control_wake: Arc::new(tokio::sync::Notify::new()),
             control_plane: Arc::new(std::sync::Mutex::new(None)),
             last_controller_snapshot: Arc::new(std::sync::Mutex::new(None)),
@@ -857,14 +859,18 @@ impl Daemon {
                 _ = self.control_wake.notified() => {},
             }
             if let Err(error) = self.sync_control_snapshot().await {
-                if let Err(restore_error) = self.restore_cached_topology().await {
-                    eprintln!("[daemon] cached topology retry failed: {restore_error}");
-                }
-                if error != "control plane is not enrolled" {
-                    eprintln!("[daemon] control snapshot sync failed: {error}");
-                    self.memory.set_last_poll_error(Some(error)).await;
-                }
+                self.handle_control_sync_failure(error).await;
             }
+        }
+    }
+
+    async fn handle_control_sync_failure(&self, error: String) {
+        if let Err(restore_error) = self.restore_cached_topology().await {
+            eprintln!("[daemon] cached topology retry failed: {restore_error}");
+        }
+        if error != "control plane is not enrolled" {
+            eprintln!("[daemon] control snapshot sync failed: {error}");
+            self.memory.set_last_poll_error(Some(error)).await;
         }
     }
 
@@ -918,7 +924,8 @@ impl Daemon {
         }
     }
     async fn restore_cached_topology(&self) -> Result<(), String> {
-        let _sync = self.control_sync.lock().await;
+        let mut topology_started = self.control_sync.lock().await;
+        if *topology_started { return Ok(()); }
         let Some(mut config) = self.server_config.lock().await.clone() else { return Ok(()); };
         if config.control_node_id.is_none() { return Ok(()); }
         let (snapshot, mut ports) = match topology_cache::load(&self.config.data_dir, &config) {
@@ -936,7 +943,9 @@ impl Daemon {
         self.memory.restore_ports(&ports).await?;
         let key = config.wg_private_key.as_deref().filter(|s| !s.is_empty())
             .ok_or("wireguard private key missing from server configuration")?;
-        self.memory.apply_topology_snapshot(snapshot, key).await
+        self.memory.apply_topology_snapshot(snapshot, key).await?;
+        *topology_started = true;
+        Ok(())
     }
 
     async fn cache_topology(&self, config: &mut ServerConfig, snapshot: &TopologySnapshot) -> Result<(), String> {
@@ -973,7 +982,7 @@ impl Daemon {
 
 
     async fn apply_pushed_snapshot(&self, snapshot: TopologySnapshot) -> Result<(), String> {
-        let _sync = self.control_sync.lock().await;
+        let mut topology_started = self.control_sync.lock().await;
         let mut config = self
             .server_config
             .lock()
@@ -992,6 +1001,7 @@ impl Daemon {
             .ok_or_else(|| "wireguard private key missing from server configuration".to_string())?
             .to_owned();
         self.cache_topology(&mut config, &snapshot).await?;
+        *topology_started = true;
         self.restore_refresh_active(&snapshot).await?;
         self.observe_tunnel_snapshot(&snapshot);
         if let Err(error) = self.answer_pending_tunnels(&mut config, &snapshot, false).await {
@@ -1013,7 +1023,7 @@ impl Daemon {
 
     async fn sync_control_snapshot(&self) -> Result<(), String> {
         self.start_control_plane().await?;
-        let _sync = self.control_sync.lock().await;
+        let mut topology_started = self.control_sync.lock().await;
         let mut config = self
             .server_config
             .lock()
@@ -1103,6 +1113,7 @@ impl Daemon {
                     })?
                     .to_owned();
                 self.cache_topology(&mut config, &snapshot).await?;
+                *topology_started = true;
                 self.restore_refresh_active(&snapshot).await?;
                 self.observe_tunnel_snapshot(&snapshot);
                 *self.last_controller_snapshot.lock().unwrap() = Some(std::time::Instant::now());
