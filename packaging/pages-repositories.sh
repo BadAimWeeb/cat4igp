@@ -98,7 +98,7 @@ for arch in x86_64 aarch64 riscv64; do
     '
 done
 
-for arch in x86_64 aarch64; do
+for arch in x86_64 aarch64 aarch64_cortex-a53; do
     apkarch=$arch
     [[ $arch != aarch64 ]] || apkarch=aarch64_generic
     artifact "openwrt-$arch" .apk

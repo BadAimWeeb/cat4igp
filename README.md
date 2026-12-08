@@ -80,8 +80,8 @@ Add `https://c4i-repo.badaimweeb.me/alpine/v3.24` once to
 
 #### OpenWrt 25.12.x
 
-For x86/64 (`x86_64`) or armsr/armv8 (`aarch64_generic`). Keep your firmware's
-own repositories enabled for `kmod-wireguard`. OpenWrt needs the full index URL.
+Keep your firmware's own repositories enabled for `kmod-wireguard`. Select the feed
+by firmware target, not by `apk --print-arch`, which can report plain `aarch64`.
 
 ```sh
 curl -fsS "$base/keys/cat4igp-openwrt.pem.pub" -o cat4igp-openwrt.pem.pub &&
@@ -90,14 +90,17 @@ curl -fsS "$base/keys/cat4igp-openwrt.pem.pub" -o cat4igp-openwrt.pem.pub &&
 ```
 
 ```sh
-arch=$(apk --print-arch)
-case "$arch" in
-  x86_64|aarch64_generic)
-    printf '%s/openwrt/25.12.x/%s/packages.adb\n' "$base" "$arch" \
-      > /etc/apk/repositories.d/cat4igp.list &&
-      apk update && apk add cat4igp-client ;;
-  *) printf 'Unsupported OpenWrt architecture: %s\n' "$arch" >&2; false ;;
+target=$(ubus call system board | jsonfilter -e '@.release.target')
+case "$target" in
+  x86/64) arch=x86_64 ;;
+  armsr/armv8) arch=aarch64_generic ;;
+  mediatek/filogic) arch=aarch64_cortex-a53 ;; # OpenWrt One
+  *) printf 'Unsupported OpenWrt target: %s\n' "$target" >&2; arch= ;;
 esac
+[ -n "$arch" ] &&
+  printf '%s/openwrt/25.12.x/%s/packages.adb\n' "$base" "$arch" \
+    > /etc/apk/repositories.d/cat4igp.list &&
+  apk update && apk add cat4igp-client
 ```
 
 #### Portable downloads and enrollment

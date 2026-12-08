@@ -90,7 +90,7 @@ fi
 
 [[ $# == 2 || ($# == 3 && $3 == --inside) ]] || die 'Usage: build.sh DISTRO ARCH | --check'
 distro=$1 arch=$2
-case "$distro/$arch" in alpine/x86_64|alpine/aarch64|alpine/riscv64|debian/x86_64|debian/aarch64|debian/riscv64|arch/x86_64|openwrt/x86_64|openwrt/aarch64|static/x86_64|static/aarch64) ;; *) die 'Unsupported target' ;; esac
+case "$distro/$arch" in alpine/x86_64|alpine/aarch64|alpine/riscv64|debian/x86_64|debian/aarch64|debian/riscv64|arch/x86_64|openwrt/x86_64|openwrt/aarch64|openwrt/aarch64_cortex-a53|static/x86_64|static/aarch64) ;; *) die 'Unsupported target' ;; esac
 expected_host=$arch
 if [[ $distro == openwrt || $arch == riscv64 ]]; then expected_host=x86_64; fi
 [[ $(uname -m) == "$expected_host" ]] || die "This build requires a $expected_host host"
@@ -271,10 +271,11 @@ case $DISTRO in
         curl -fL --retry 3 https://sh.rustup.rs -o rustup.sh
         sh rustup.sh -y --profile minimal --default-toolchain 1.94.0
         export RUSTUP_TOOLCHAIN=1.94.0
-        rustup target add "$ARCH-unknown-linux-musl"
+        rustup target add "${ARCH%_cortex-a53}-unknown-linux-musl"
         case $ARCH in
             x86_64) target=x86/64; name=x86-64; checksum=0c8df0151a1e88feb7c03d694d61f6a18d51872815b7c811d76e2b77504d5e9c ;;
             aarch64) target=armsr/armv8; name=armsr-armv8; checksum=1b0316604a3e820b2b008a1baff3f9dac6716af942bef800930e58c7de98c98b ;;
+            aarch64_cortex-a53) target=mediatek/filogic; name=mediatek-filogic; checksum=ff4a38a397caa2cfe1c39e18f84ddede14878221b3593c3f2c4cfe24e3ec4c25 ;;
         esac
         sdk="openwrt-sdk-25.12.5-${name}_gcc-14.3.0_musl.Linux-x86_64"
         sdk_path="releases/25.12.5/targets/$target/$sdk.tar.zst"
