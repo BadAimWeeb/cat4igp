@@ -43,6 +43,7 @@ pub enum ProgressReason {
     RejectedGeneric,
     RejectedNoIpStack,
     RejectedFakeTcpNotSupported,
+    RejectedPortExhausted,
     UnknownWireAnswer,
 }
 
@@ -57,6 +58,7 @@ impl fmt::Display for ProgressReason {
             Self::RejectedGeneric => "proposal declined without a specific cause",
             Self::RejectedNoIpStack => "required IP stack unavailable",
             Self::RejectedFakeTcpNotSupported => "FakeTCP unsupported",
+            Self::RejectedPortExhausted => "configured UDP ports exhausted",
             Self::UnknownWireAnswer => "unrecognized snapshot answer",
         })
     }
@@ -229,13 +231,14 @@ impl Proposal {
             RejectedGeneric => Some(ProgressReason::RejectedGeneric),
             RejectedNoIpStack => Some(ProgressReason::RejectedNoIpStack),
             RejectedFakeTCPNotSupported => Some(ProgressReason::RejectedFakeTcpNotSupported),
+            RejectedPortExhausted => Some(ProgressReason::RejectedPortExhausted),
             _ => None,
         };
         if let Some(reason) = wire_reason(&self.local_answer).or_else(|| wire_reason(&self.remote_answer)) {
             return (Rejected, Some(reason));
         }
         match (&self.local_answer, &self.remote_answer) {
-            (WireguardAnswered::Unknown, _) | (_, WireguardAnswered::Unknown) => {
+            (WireguardAnswered::Unknown | UnknownCode(_), _) | (_, WireguardAnswered::Unknown | UnknownCode(_)) => {
                 (ProgressState::Unknown, Some(ProgressReason::UnknownWireAnswer))
             }
             (Unanswered, _) if self.local_reason == Some(ProgressReason::AnswerAccepted) => {

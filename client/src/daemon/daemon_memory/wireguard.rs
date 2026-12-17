@@ -616,9 +616,22 @@ impl DaemonMemory {
         local_private_key: &str,
         blocked: &HashSet<i32>,
     ) -> (Result<(), String>, HashSet<i32>) {
+        let (mut errors, mut failed) = self.remove_stale_wireguard(snapshot, blocked).await;
+        let mut creation_blocked = blocked.clone();
+        creation_blocked.extend(&failed);
+        let (apply_errors, apply_failed) = self.apply_wireguard(snapshot, local_private_key, &creation_blocked).await;
+        errors.extend(apply_errors);
+        failed.extend(apply_failed);
+        (if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }, failed)
+    }
+
+    pub(super) async fn remove_stale_wireguard(
+        &self, snapshot: &TopologySnapshot, blocked: &HashSet<i32>,
+    ) -> (Vec<String>, HashSet<i32>) {
         let mut switched = self.refresh_switched.lock().await;
         let mut preserved = self.refresh_preserved.lock().await;
         let mut active = self.wireguard.lock().await;
+        let snapshot_ids: HashSet<_> = snapshot.tunnels.iter().map(|t| t.tunnel_id).collect();
         let desired_ids: HashSet<i32> = snapshot
             .tunnels
             .iter()
@@ -629,17 +642,14 @@ impl DaemonMemory {
             })
             .map(|t| t.tunnel_id)
             .collect();
-        let memory_arc = Arc::new(self.clone());
 
         // Removals run before fallible creations; failed teardown stays tracked for the next poll.
-        let stale_ids: Vec<i32> = active
-            .keys()
-            .copied()
-            .filter(|id| !desired_ids.contains(id) && !blocked.contains(id))
-            .collect();
+        let mut stale_ids: HashSet<_> = active.keys().copied().filter(|id| !desired_ids.contains(id)).collect();
+        stale_ids.extend(self.refresh_wireguard.lock().await.keys().chain(self.refresh_ports.lock().await.keys())
+            .copied().filter(|id| !snapshot_ids.contains(id)));
         let mut errors = Vec::new();
         let mut failed = HashSet::new();
-        for id in stale_ids {
+        for id in stale_ids.into_iter().filter(|id| !blocked.contains(id)) {
             let mut candidates = self.refresh_wireguard.lock().await;
             if let Some(candidate) = candidates.get_mut(&id) {
                 if let Err(error) = candidate.teardown().await {
@@ -649,42 +659,51 @@ impl DaemonMemory {
                 }
             }
             candidates.remove(&id);
-            let protected = self.rejected_refresh_ports.lock().await;
-            if !protected.contains(&id) {
-                if let Some(port) = self.refresh_ports.lock().await.remove(&id) { self.port_mgmt.release(port); }
-            }
-            drop(protected);
-            switched.remove(&id);
-            preserved.remove(&id);
-            drop(candidates);
             if let Some(stale) = active.get_mut(&id) {
                 let teardown = stale.teardown().await.map_err(|error| error.to_string());
                 match teardown {
                     Ok(()) => {
                         active.remove(&id);
-                        self.release_tunnel_port(id).await;
                         self.advertised_endpoints.lock().await.remove(&id);
                     }
                     Err(error) => {
                         errors.push(format!("failed to teardown tunnel {id}: {error}"));
                         failed.insert(id);
+                        continue;
                     }
                 }
             }
+            let protected = self.rejected_refresh_ports.lock().await;
+            if !protected.contains(&id) {
+                if let Some(port) = self.refresh_ports.lock().await.remove(&id) { self.port_mgmt.release(port); }
+            }
+            switched.remove(&id);
+            preserved.remove(&id);
         }
-        let snapshot_ids: HashSet<i32> = snapshot.tunnels.iter().map(|t| t.tunnel_id).collect();
         let unused: Vec<i32> = self
             .reserved_ports
             .lock()
             .await
             .keys()
             .copied()
-            .filter(|id| !snapshot_ids.contains(id) && !active.contains_key(id) && !blocked.contains(id))
+            .filter(|id| !snapshot_ids.contains(id) && !active.contains_key(id) && !blocked.contains(id) && !failed.contains(id))
             .collect();
         for id in unused {
             self.release_tunnel_port(id).await;
             self.advertised_endpoints.lock().await.remove(&id);
         }
+        (errors, failed)
+    }
+
+    pub(super) async fn apply_wireguard(
+        &self, snapshot: &TopologySnapshot, local_private_key: &str, blocked: &HashSet<i32>,
+    ) -> (Vec<String>, HashSet<i32>) {
+        let switched = self.refresh_switched.lock().await;
+        let preserved = self.refresh_preserved.lock().await;
+        let mut active = self.wireguard.lock().await;
+        let memory_arc = Arc::new(self.clone());
+        let mut errors = Vec::new();
+        let mut failed = HashSet::new();
 
         for tunnel in &snapshot.tunnels {
             let is_ready = self.wireguard_enabled && (!tunnel.faketcp || cfg!(target_os = "linux"))
@@ -755,7 +774,7 @@ impl DaemonMemory {
             active.insert(tunnel.tunnel_id, new_tunnel);
         }
 
-        (if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }, failed)
+        (errors, failed)
     }
 }
 

@@ -75,7 +75,6 @@ pub(crate) fn has_pending(state: &State) -> bool { state.pending.is_some() }
 
 pub(crate) fn apply(conn: &mut SqliteConnection, tunnel: &crate::models::WireguardTunnel, node: i32, answer: &RefreshAnswer, at: chrono::NaiveDateTime) -> QueryResult<Result<(), String>> {
     let mut state = load(conn, tunnel.id)?;
-    if state.mode != RefreshMode::DualLink { return Ok(Err("tunnel is not in dual-link mode".into())); }
     if node != tunnel.node_id_peer1 && node != tunnel.node_id_peer2 { return Ok(Err("unauthorized peer".into())); }
     let i = usize::from(node != tunnel.node_id_peer1);
     if answer.stage == RefreshStage::Offer {

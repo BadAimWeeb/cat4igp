@@ -42,6 +42,10 @@ pub struct FeatureSupport {
     pub refresh_dual_link: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wireguard_stats: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wireguard_extended_answers: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wireguard_port_rotation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openvpn: Option<OpenvpnSupport>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -68,7 +72,7 @@ impl FeatureSupport {
     }
     /// Features understood by the controller, independently of client backends.
     pub fn server() -> Self {
-        Self { wireguard: true, l2tp_v2: true, l2tp_v3: true, faketcp: true, fec: true, refresh_proxy: true, refresh_dual_link: true, wireguard_stats: true, openvpn: Some(OpenvpnSupport::Controller), openvpn_dns: true, openvpn_reachability: None }
+        Self { wireguard: true, l2tp_v2: true, l2tp_v3: true, faketcp: true, fec: true, refresh_proxy: true, refresh_dual_link: true, wireguard_stats: true, wireguard_extended_answers: true, wireguard_port_rotation: true, openvpn: Some(OpenvpnSupport::Controller), openvpn_dns: true, openvpn_reachability: None }
     }
 
     pub fn supports(&self, required: Self) -> bool {

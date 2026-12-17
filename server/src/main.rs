@@ -27,7 +27,6 @@ mod daemon {
     pub(crate) use crate::client_control as control;
 }
 pub mod db;
-pub mod ext;
 pub mod models;
 pub mod router;
 pub mod schema;
@@ -377,11 +376,14 @@ fn control_response(
                 if let Some(ports) = &mut report.openvpn_listener_ports {
                     crate::mesh_openvpn::record_tcp_failures(conn, identity.node_id, &std::mem::take(&mut ports.failed_tcp_endpoints), applied_at.and_utc().timestamp())?;
                 }
+                let port_decline_changed = crate::db::feature_support(conn, identity.node_id)?
+                    .is_some_and(|features| features.wireguard_extended_answers) != report.features.wireguard_extended_answers;
                 crate::db::save_client_report(conn, identity.node_id, &report)?;
                 let mut snapshots = Vec::new();
                 let node = Some(identity.node_id);
                 let mut changed = crate::mesh_l2tp::reconcile(conn, node)?;
                 changed.extend(crate::mesh_openvpn::reconcile(conn, node, applied_at)?);
+                if port_decline_changed { changed.insert(identity.node_id); }
                 for node in changed {
                     let revision = crate::db::bump_control_revision_at(conn, node, applied_at)?;
                     snapshots.push(crate::db::topology_snapshot(conn, node, revision)?);

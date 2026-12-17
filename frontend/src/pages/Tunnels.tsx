@@ -214,11 +214,13 @@ const wireguardAnswerLabels = {
   RejectedGeneric: "Rejected",
   RejectedNoIpStack: "Rejected: required IP stack unavailable",
   RejectedFakeTCPNotSupported: "Rejected: FakeTCP unsupported",
+  RejectedPortExhausted: "Rejected: configured UDP ports exhausted",
   Unknown: "Answer unknown",
 };
 
 function WireguardAnswer({ answer = "Unknown" }: { answer?: Inventory["tunnels"][number]["peer1_answered"] }) {
-  return <Chip size="small" variant="outlined" label={wireguardAnswerLabels[answer]}
+  const label = answer.startsWith("UnknownCode") ? answer : wireguardAnswerLabels[answer as keyof typeof wireguardAnswerLabels];
+  return <Chip size="small" variant="outlined" label={label}
     color={answer.startsWith("Rejected") ? "error" : "default"} />;
 }
 

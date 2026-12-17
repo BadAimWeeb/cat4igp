@@ -396,6 +396,14 @@ fn authenticated_client_version_is_reported_without_openvpn() {
         assert_eq!(node["features"]["wireguard"], true);
         assert!(node.get("openvpn_listener_ports").is_none());
     }
+    for (advertised, expected_revision, expected_pushes) in [(true, 1, 1), (true, 1, 0), (false, 2, 1)] {
+        let ControlRequest::Features(mut report) = request("test".into()) else { unreachable!() };
+        report.features.wireguard_extended_answers = advertised;
+        let (response, pushes) = control_response(&mut conn, &peer, "", &controller, "test", ControlRequest::Features(report));
+        assert!(matches!(response, ControlResponse::Features(reply) if reply.features.wireguard_extended_answers));
+        assert_eq!(pushes.len(), expected_pushes);
+        assert_eq!(crate::db::control_identity_for_node(&mut conn, 1).unwrap().topology_revision, expected_revision);
+    }
 }
 
 #[test]

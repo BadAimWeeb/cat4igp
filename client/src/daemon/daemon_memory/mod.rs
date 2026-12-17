@@ -129,32 +129,57 @@ impl DaemonMemory {
         snapshot: TopologySnapshot,
         local_private_key: &str,
     ) -> Result<(), String> {
+        let (errors, blocked) = self.remove_stale_topology(&snapshot).await;
+        self.apply_cleaned_topology(&snapshot, local_private_key, errors, blocked).await.0
+    }
+
+    pub(super) async fn remove_stale_topology(&self, snapshot: &TopologySnapshot)
+        -> (Vec<String>, std::collections::HashSet<i32>)
+    {
         let mut errors = Vec::new();
-        // Remove dependents before changing their WireGuard underlay. A failed
-        // teardown blocks only that underlay, not unrelated tunnels.
+        let mut blocked;
+        // Remove dependents before changing their WireGuard underlay.
         #[cfg(target_os = "linux")]
         {
-            if let Err(error) = self.remove_stale_l2tp(&snapshot).await { errors.push(error); }
-            if let Err(error) = self.remove_stale_l2tp_v2(&snapshot).await { errors.push(error); }
-            if let Err(error) = self.remove_stale_openvpn(&snapshot).await { errors.push(error); }
-            let mut blocked = self.l2tp_cleanup_pending_underlays().await;
+            if let Err(error) = self.remove_stale_l2tp(snapshot).await { errors.push(error); }
+            if let Err(error) = self.remove_stale_l2tp_v2(snapshot).await { errors.push(error); }
+            if let Err(error) = self.remove_stale_openvpn(snapshot).await { errors.push(error); }
+            blocked = self.l2tp_cleanup_pending_underlays().await;
             blocked.extend(self.pending_l2tp_v2_underlays().await);
-            let (result, failed) = self.reconcile_wireguard_tunnels_excluding(&snapshot, local_private_key, &blocked).await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        { blocked = std::collections::HashSet::new(); }
+        let (remove_errors, failed) = self.remove_stale_wireguard(snapshot, &blocked).await;
+        errors.extend(remove_errors);
+        blocked.extend(failed);
+        (errors, blocked)
+    }
+
+    pub(super) async fn apply_cleaned_topology(
+        &self, snapshot: &TopologySnapshot, local_private_key: &str,
+        mut errors: Vec<String>, mut blocked: std::collections::HashSet<i32>,
+    ) -> (Result<(), String>, bool) {
+        let listener_released;
+        let (apply_errors, failed) = self.apply_wireguard(snapshot, local_private_key, &blocked).await;
+        errors.extend(apply_errors);
+        blocked.extend(failed);
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(error) = self.reconcile_l2tp_excluding(snapshot, &blocked).await { errors.push(error); }
+            if let Err(error) = self.reconcile_l2tp_v2_excluding(snapshot, &blocked).await { errors.push(error); }
+            let (result, released) = self.reconcile_openvpn(snapshot).await;
             if let Err(error) = result { errors.push(error); }
-            blocked.extend(failed);
-            if let Err(error) = self.reconcile_l2tp_excluding(&snapshot, &blocked).await { errors.push(error); }
-            if let Err(error) = self.reconcile_l2tp_v2_excluding(&snapshot, &blocked).await { errors.push(error); }
-            if let Err(error) = self.reconcile_openvpn(&snapshot).await { errors.push(error); }
+            listener_released = released;
         }
         #[cfg(not(target_os = "linux"))]
         {
-            if let Err(error) = self.reconcile_wireguard_tunnels(&snapshot, local_private_key).await { errors.push(error); }
             if !snapshot.l2tp_tunnels.is_empty() || !snapshot.l2tp_v2_tunnels.is_empty() {
                 errors.push("L2TP requires Linux".into());
             }
             if !snapshot.openvpn_tunnels.is_empty() { errors.push("OpenVPN requires Linux".into()); }
+            listener_released = false;
         }
-        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+        (if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }, listener_released)
     }
 
     pub async fn set_last_poll_error(&self, error: Option<String>) {
@@ -218,15 +243,16 @@ impl DaemonMemory {
         Ok(())
     }
 
-    pub async fn reserve_tunnel_port(&self, tunnel_id: i32) -> Result<u16, String> {
+    pub(super) async fn cached_port(&self, id: i32) -> Option<u16> {
+        self.reserved_ports.lock().await.get(&id).copied()
+    }
+
+    pub async fn reserve_tunnel_port(&self, tunnel_id: i32) -> std::io::Result<u16> {
         let mut reserved = self.reserved_ports.lock().await;
         if let Some(port) = reserved.get(&tunnel_id) {
             return Ok(*port);
         }
-        let port = self
-            .port_mgmt
-            .allocate()
-            .map_err(|error| error.to_string())?;
+        let port = self.port_mgmt.allocate()?;
         reserved.insert(tunnel_id, port);
         Ok(port)
     }
@@ -242,12 +268,8 @@ impl DaemonMemory {
         (self.l2tp_excluded_ports.0..self.l2tp_excluded_ports.1).contains(&port) || self.port_mgmt.is_reserved(port)
     }
 
-    pub async fn endpoint_changed(&self, tunnel_id: i32, endpoint: &str) -> bool {
-        self.advertised_endpoints
-            .lock()
-            .await
-            .get(&tunnel_id)
-            .is_none_or(|previous| previous != endpoint)
+    pub(super) async fn advertised_endpoint(&self, tunnel_id: i32) -> Option<String> {
+        self.advertised_endpoints.lock().await.get(&tunnel_id).cloned()
     }
 
     pub async fn remember_endpoint(&self, tunnel_id: i32, endpoint: String) {
@@ -261,8 +283,15 @@ impl DaemonMemory {
 
 #[tokio::test]
 async fn empty_snapshot_releases_inactive_reservations() {
-    let memory = DaemonMemory::new(ClientConfig::default());
-    memory.reserve_tunnel_port(7).await.unwrap();
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    drop(socket);
+    let mut config = ClientConfig::default();
+    config.port_range.min = port;
+    config.port_range.max = port + 1;
+    let memory = DaemonMemory::new(config);
+    assert_eq!(memory.reserve_tunnel_port(7).await.unwrap(), port);
+    assert!(memory.reserve_tunnel_port(8).await.is_err());
     memory.remember_endpoint(7, "127.0.0.1:1234".into()).await;
     memory
         .reconcile_wireguard_tunnels(
@@ -280,6 +309,7 @@ async fn empty_snapshot_releases_inactive_reservations() {
         .unwrap();
     assert!(memory.reserved_ports.lock().await.is_empty());
     assert!(memory.advertised_endpoints.lock().await.is_empty());
+    assert_eq!(memory.reserve_tunnel_port(8).await.unwrap(), port);
 }
 
 #[cfg(target_os = "linux")]

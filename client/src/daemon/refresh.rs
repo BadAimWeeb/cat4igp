@@ -300,7 +300,8 @@ impl Daemon {
         }
         if tunnel.faketcp { return Err("FakeTCP refresh requires a public hostname and port forwarding".into()); }
         let mut detector = crate::network::PublicIpDetector::new();
-        detector.init().await?;
+        tokio::time::timeout(std::time::Duration::from_secs(15), detector.init_mapping(tunnel.endpoint_ipv6))
+            .await.map_err(|_| "refresh STUN discovery timed out".to_string())??;
         tokio::time::timeout(std::time::Duration::from_secs(15), self.memory.refresh_mapped_addr(tunnel.tunnel_id, &detector, tunnel.endpoint_ipv6)).await.map_err(|_| "refresh mapping discovery timed out".to_string())?
     }
 
@@ -339,13 +340,21 @@ impl Daemon {
     pub(super) async fn reconcile_refresh(&self, config: &mut ServerConfig, snapshot: &TopologySnapshot) -> Result<(), String> {
         let required = FeatureSupport { wireguard: true, refresh_dual_link: true, ..Default::default() };
         if !self.feature_support().supports(required) || !self.server_features.read().unwrap().is_some_and(|f| f.supports(required)) { return Ok(()); }
+        let range_rotation = self.feature_support().wireguard_port_rotation
+            && self.server_features.read().unwrap().is_some_and(|f| f.wireguard_port_rotation);
         let mut store = self.refresh_state.lock().await;
         store.bind(config)?;
         let mut in_flight = store.records.iter().filter(|(id, r)| r.candidate.is_some() && snapshot.tunnels.iter().any(|t| t.tunnel_id == **id)).count();
-        for tunnel in snapshot.tunnels.iter().filter(|t| t.refresh_mode == RefreshMode::DualLink) {
+        for tunnel in &snapshot.tunnels {
             if !self.memory.wireguard_is_active(tunnel.tunnel_id).await { continue; }
             let id = tunnel.tunnel_id;
             let pending = tunnel.refresh.pending.as_ref();
+            let outside_range = self.memory.cached_port(id).await.is_some_and(|port|
+                !(self.config.port_range.min..self.config.port_range.max).contains(&port));
+            let dual = tunnel.refresh_mode == RefreshMode::DualLink;
+            // Existing transitions must finish even if no new one would be started.
+            if !dual && pending.is_none() && !store.records.get(&id).is_some_and(|r| r.candidate.is_some())
+                && (!range_rotation || !outside_range) { continue; }
             if store.records.get(&id).and_then(|record| record.active.as_ref()).is_some_and(|active| active.generation != tunnel.refresh.active_generation) { continue; }
             let record = store.records.entry(id).or_default();
             if record.rejected_candidate {
@@ -382,7 +391,10 @@ impl Daemon {
                 store.save(&self.config.data_dir)?;
             }
             let record = store.records.get(&id).unwrap();
-            let initiate = pending.is_none() && (record.candidate.is_some() || (in_flight == 0 && now()? >= record.next_attempt));
+            let initiate = pending.is_none() && (record.candidate.is_some()
+                || (in_flight == 0 && ((dual && now()? >= record.next_attempt)
+                    || ((dual || range_rotation) && outside_range
+                        && (record.last_attempt == 0 || now()? >= record.last_attempt.saturating_add(300))))));
             if pending.is_none() && !initiate { continue; }
             let generation = pending.map_or(tunnel.refresh.next_generation, |p| p.generation);
             if tunnel.refresh.active_slot > 1 { return Err(format!("invalid active slot for tunnel {id}")); }

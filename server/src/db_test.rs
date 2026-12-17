@@ -1938,7 +1938,6 @@ fn fresh_id_answer_deduplication_preserves_state_transitions_and_refresh_guard()
             assert_eq!(control_identity_for_node(&mut conn, node).unwrap().topology_revision, revision);
         }
     }
-    crate::refresh::set_mode(&mut conn, 1, RefreshMode::DualLink).unwrap().unwrap();
     let mut offer = answer(5, None, None);
     offer.answer.refresh = Some(RefreshAnswer {
         generation: 1,
@@ -1948,7 +1947,19 @@ fn fresh_id_answer_deduplication_preserves_state_transitions_and_refresh_guard()
             public_key: "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
         }),
     });
+    let unsupported = AnswerOutcome::Rejected("both peers must support WireGuard port rotation".into());
+    assert_eq!(apply_answer(&mut conn, &offer).unwrap(), unsupported);
+    let features = FeatureSupport { wireguard: true, refresh_dual_link: true, wireguard_port_rotation: true, ..Default::default() };
+    set_feature_support(&mut conn, 2, features).unwrap();
+    offer.request_id = "one-capable-peer".into();
+    assert_eq!(apply_answer(&mut conn, &offer).unwrap(), unsupported);
+    assert_eq!(get_wireguard_answers(&mut conn, 2).unwrap()[0].endpoint_peer2.as_deref(), Some("192.0.2.2:4321"));
+    set_feature_support(&mut conn, 1, features).unwrap();
+    offer.request_id = "two-capable-peers".into();
     assert_eq!(apply_answer(&mut conn, &offer).unwrap(), changed);
+    let state = crate::refresh::load(&mut conn, 1).unwrap();
+    assert_eq!(state.mode, RefreshMode::Current);
+    assert!(crate::refresh::has_pending(&state));
     assert_eq!(apply_answer(&mut conn, &moved).unwrap(), unchanged);
     let pending = answer(6, Some("192.0.2.2:4321"), None);
     assert_eq!(apply_answer(&mut conn, &pending).unwrap(), AnswerOutcome::Rejected("refresh in progress".into()));
@@ -1957,10 +1968,15 @@ fn fresh_id_answer_deduplication_preserves_state_transitions_and_refresh_guard()
     offer.answer.refresh = Some(RefreshAnswer { generation: 1, stage: RefreshStage::Abort, offer: None });
     assert_eq!(apply_answer(&mut conn, &offer).unwrap(), changed);
     assert_eq!(apply_answer(&mut conn, &pending).unwrap(), AnswerOutcome::Rejected("refresh in progress".into()));
-    let final_decline = answer(8, None, Some(2));
+    let final_decline = answer(8, None, Some(5));
     assert_eq!(apply_answer(&mut conn, &final_decline).unwrap(), changed);
     let tunnel = &get_wireguard_answers(&mut conn, 2).unwrap()[0];
-    assert_eq!((tunnel.peer2_answered, tunnel.endpoint_peer2.as_deref()), (2, None));
+    use cat4igp_shared::custom_type::WireguardAnswered;
+    assert_eq!((tunnel.peer2_answered, tunnel.endpoint_peer2.as_deref()), (5, None));
+    assert_eq!(topology_snapshot(&mut conn, 1, 6).unwrap().tunnels[0].remote_response, WireguardAnswered::RejectedNoIpStack);
+    assert_eq!(topology_snapshot(&mut conn, 2, 6).unwrap().tunnels[0].local_answered, WireguardAnswered::RejectedNoIpStack);
+    set_feature_support(&mut conn, 1, FeatureSupport { wireguard_extended_answers: true, ..FeatureSupport::server() }).unwrap();
+    assert_eq!(topology_snapshot(&mut conn, 1, 7).unwrap().tunnels[0].remote_response, WireguardAnswered::RejectedPortExhausted);
 }
 
 #[test]

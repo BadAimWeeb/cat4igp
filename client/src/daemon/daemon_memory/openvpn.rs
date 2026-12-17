@@ -106,7 +106,7 @@ fn probe_listener(bind: SocketAddr) -> io::Result<()> {
 fn scan_ports(range: TcpPortRange, cursor: &mut Option<u16>, mut available: impl FnMut(u16) -> bool) -> Vec<u16> {
     let min = u32::from(range.min);
     let width = range.max - min;
-    let start = u32::from(cursor.unwrap_or(range.min)) - min;
+    let start = u32::from(cursor.filter(|&port| range.contains(port)).unwrap_or(range.min)) - min;
     let steps = width.min(PORT_SCAN_BUDGET as u32);
     let mut offers = Vec::new();
     for step in 0..steps {
@@ -296,18 +296,25 @@ impl DaemonMemory {
         }).await
     }
 
-    pub(super) async fn reconcile_openvpn(&self, snapshot: &TopologySnapshot) -> Result<(), String> {
+    pub(super) async fn reconcile_openvpn(&self, snapshot: &TopologySnapshot) -> (Result<(), String>, bool) {
         let mut active = self.openvpn.lock().await;
+        let assignments_released;
         {
             let mut state = self.openvpn_port_offers.lock().await;
-            let PortOfferState { desired, assigned_ports, desired_cursor, .. } = &mut *state;
+            let previous = std::mem::take(&mut state.assigned_ports);
+            let PortOfferState { desired, assigned_ports, desired_cursor, next_port, .. } = &mut *state;
             desired.clear();
-            assigned_ports.clear();
             for info in &snapshot.openvpn_tunnels {
                 if let OpenvpnTransport::Listener { bind } = info.transport {
                     desired.push((info.tunnel_id, bind));
                     assigned_ports.insert(bind.port());
                 }
+            }
+            assignments_released = previous.iter().any(|port| !assigned_ports.contains(port));
+            if assignments_released {
+                // Look at freshly freed ports first, even if the scan cursor was elsewhere.
+                let released = previous.into_iter().filter(|port| !assigned_ports.contains(port) && self.openvpn_tcp_port_range.contains(*port)).min();
+                if released.is_some() { *next_port = [released; 2]; }
             }
             if *desired_cursor >= desired.len() { *desired_cursor = 0; }
         }
@@ -374,7 +381,7 @@ impl DaemonMemory {
                 Err(error) => errors.push(format!("OpenVPN {}: {error}", info.tunnel_id)),
             }
         }
-        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+        (if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }, assignments_released)
     }
 }
 

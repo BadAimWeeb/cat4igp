@@ -1,5 +1,5 @@
+use cat4igp_shared::custom_type::WireguardAnswered;
 use crate::{
-    ext,
     models::{Invite, Node},
 };
 use diesel::prelude::*;
@@ -941,6 +941,7 @@ pub fn topology_snapshot(
         .into_iter()
         .collect::<std::collections::HashSet<_>>();
     let tunnels = get_wireguard_answers(conn, node_id_val)?;
+    let port_decline = feature_support(conn, node_id_val)?.is_some_and(|features| features.wireguard_extended_answers);
     let tunnels = tunnels
         .into_iter()
         .map(|tunnel| {
@@ -971,14 +972,14 @@ pub fn topology_snapshot(
                     tunnel.endpoint_peer1
                 },
                 local_answered: if self_p1 {
-                    tunnel.peer1_answered.into()
+                    WireguardAnswered::from_snapshot_code(tunnel.peer1_answered, port_decline)
                 } else {
-                    tunnel.peer2_answered.into()
+                    WireguardAnswered::from_snapshot_code(tunnel.peer2_answered, port_decline)
                 },
                 remote_response: if self_p1 {
-                    tunnel.peer2_answered.into()
+                    WireguardAnswered::from_snapshot_code(tunnel.peer2_answered, port_decline)
                 } else {
-                    tunnel.peer1_answered.into()
+                    WireguardAnswered::from_snapshot_code(tunnel.peer1_answered, port_decline)
                 },
                 mtu: tunnel.mtu,
                 endpoint_ipv6: tunnel.endpoint_ipv6,
@@ -1048,7 +1049,7 @@ fn answer_wireguard_tunnel(
     } else {
         (tunnel.peer2_answered, tunnel.endpoint_peer2.as_deref())
     };
-    let status = decline_type.unwrap_or(ext::WireguardAnswered::Answered as i16);
+    let status = decline_type.unwrap_or(WireguardAnswered::Answered.into());
     if previous_status == status
         && (previous_endpoint == endpoint
             || parsed_endpoint.is_some_and(|new| previous_endpoint.and_then(|old| old.parse().ok()) == Some(new)))
@@ -1358,6 +1359,14 @@ fn apply_new_answer(conn: &mut SqliteConnection, command: &AnswerCommand) -> Que
         if answer.endpoint.is_some() || answer.decline_type.is_some() {
             return Ok(AnswerOutcome::Rejected("refresh answer cannot include a legacy answer".into()));
         }
+        if refresh.stage == RefreshStage::Offer && state.mode != cat4igp_shared::control::RefreshMode::DualLink
+            && !crate::refresh::has_pending(&state) {
+            for peer in [tunnel.node_id_peer1, tunnel.node_id_peer2] {
+                if !feature_support(conn, peer)?.is_some_and(|features| features.wireguard_port_rotation && features.refresh_dual_link) {
+                    return Ok(AnswerOutcome::Rejected("both peers must support WireGuard port rotation".into()));
+                }
+            }
+        }
         if !matches!(refresh.stage, RefreshStage::Abort | RefreshStage::RolledBack)
             && let Err(reason) = validate_answer_features(conn, command.node_id, &tunnel, &state)
         {
@@ -1376,7 +1385,8 @@ fn apply_new_answer(conn: &mut SqliteConnection, command: &AnswerCommand) -> Que
         if crate::refresh::has_pending(&state) {
             return Ok(AnswerOutcome::Rejected("refresh in progress".into()));
         }
-        if answer.decline_type.is_some_and(|value| !matches!(value, 2 | 3)) {
+        if answer.decline_type.is_some_and(|value| !matches!(WireguardAnswered::from(value),
+            WireguardAnswered::RejectedGeneric | WireguardAnswered::RejectedNoIpStack | WireguardAnswered::RejectedPortExhausted)) {
             return Ok(AnswerOutcome::Rejected("invalid decline type".into()));
         }
         let endpoint = answer.endpoint.as_deref();

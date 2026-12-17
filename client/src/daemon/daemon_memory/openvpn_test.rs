@@ -57,10 +57,28 @@ async fn occupied_and_out_of_range_listener_assignments_are_explicitly_unavailab
     assigned.transport = OpenvpnTransport::Listener { bind: (Ipv4Addr::UNSPECIFIED, port).into() };
     let mut out_of_range = second();
     out_of_range.transport = OpenvpnTransport::Listener { bind: (Ipv4Addr::UNSPECIFIED, 1).into() };
-    assert!(memory.reconcile_openvpn(&snapshot(vec![assigned, out_of_range])).await.is_err());
+    assert!(memory.reconcile_openvpn(&snapshot(vec![assigned, out_of_range])).await.0.is_err());
     let (held, _) = memory.openvpn_listener_ports().await;
     assert!(held.ipv4.is_empty());
     assert_eq!(held.unavailable, [port, 1]);
+}
+
+#[tokio::test]
+async fn deleted_listener_is_offered_again() {
+    let socket = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    drop(socket);
+    let memory = DaemonMemory::new(ClientConfig {
+        tcp_port_range: TcpPortRange { min: port, max: u32::from(port) + 1 }, ..Default::default()
+    });
+    let mut info = spec(listener("0.0.0.0"), OpenvpnDevice::Tun);
+    info.transport = OpenvpnTransport::Listener { bind: (Ipv4Addr::UNSPECIFIED, port).into() };
+    memory.reconcile_openvpn(&snapshot(vec![info])).await.0.unwrap_err();
+    assert!(memory.openvpn_listener_ports().await.0.ipv4.is_empty());
+    let (result, released) = memory.reconcile_openvpn(&snapshot(vec![])).await;
+    result.unwrap();
+    assert!(released);
+    assert_eq!(memory.openvpn_listener_ports().await.0.ipv4, [port]);
 }
 
 
@@ -154,7 +172,7 @@ async fn unproven_cleanup_is_retained_and_shutdown_continues() {
     assert!(error.contains("OpenVPN 7") && error.contains("still present"), "{error}");
     assert!(memory.openvpn.lock().await[&7].cleanup_pending);
     // A pending entry is never treated as healthy, even if the snapshot restores it.
-    memory.reconcile_openvpn(&snapshot(vec![first.clone(), second.clone()])).await.unwrap();
+    memory.reconcile_openvpn(&snapshot(vec![first.clone(), second.clone()])).await.0.unwrap();
     assert!(memory.remove_stale_openvpn(&snapshot(vec![first, second])).await.unwrap_err().contains("OpenVPN 7"));
     assert!(memory.cleanup_openvpn().await.unwrap_err().contains("OpenVPN 7"));
     assert_eq!(ids(&memory).await, [7]);
@@ -166,7 +184,7 @@ async fn disabled_backend_fails_closed() {
     assert_eq!(memory.openvpn_fingerprint(), None);
     let mut info = spec(listener("0.0.0.0"), OpenvpnDevice::Tun);
     info.transport = OpenvpnTransport::Listener { bind: "0.0.0.0:51820".parse().unwrap() };
-    let error = memory.reconcile_openvpn(&snapshot(vec![info])).await.unwrap_err();
+    let error = memory.reconcile_openvpn(&snapshot(vec![info])).await.0.unwrap_err();
     assert!(error.contains("OpenVPN 7") && error.contains("disabled in client configuration"), "{error}");
     assert!(ids(&memory).await.is_empty());
 }
@@ -178,22 +196,22 @@ async fn snapshot_conflicts_are_rejected_before_probing() {
     let mut reused = second();
     reused.local_address = first.peer_address;
     reused.peer_address = first.local_address;
-    let error = memory.reconcile_openvpn(&snapshot(vec![first.clone(), reused])).await.unwrap_err();
+    let error = memory.reconcile_openvpn(&snapshot(vec![first.clone(), reused])).await.0.unwrap_err();
     assert!(error.contains("OpenVPN 7: OpenVPN /31 pair reused") && error.contains("OpenVPN 8: OpenVPN /31 pair reused"), "{error}");
 
     let mut port = second();
     port.transport = listener("192.0.2.1");
-    let error = memory.reconcile_openvpn(&snapshot(vec![first.clone(), port])).await.unwrap_err();
+    let error = memory.reconcile_openvpn(&snapshot(vec![first.clone(), port])).await.0.unwrap_err();
     assert!(error.contains("listener address reused"), "{error}");
 
     let mut out_of_range = first.clone();
     out_of_range.transport = OpenvpnTransport::Listener { bind: "0.0.0.0:52000".parse().unwrap() };
-    assert!(memory.reconcile_openvpn(&snapshot(vec![out_of_range])).await.unwrap_err().contains("outside tcp_port_range"));
+    assert!(memory.reconcile_openvpn(&snapshot(vec![out_of_range])).await.0.unwrap_err().contains("outside tcp_port_range"));
     let memory_without_backend = DaemonMemory::new(ClientConfig { openvpn: Some(OpenvpnConfig { enabled: false, ..automatic() }), ..Default::default() });
     for port in [51820, 51999] {
         let mut allowed = first.clone();
         allowed.transport = OpenvpnTransport::Listener { bind: (Ipv4Addr::UNSPECIFIED, port).into() };
-        assert!(memory_without_backend.reconcile_openvpn(&snapshot(vec![allowed])).await.unwrap_err().contains("disabled in client configuration"),
+        assert!(memory_without_backend.reconcile_openvpn(&snapshot(vec![allowed])).await.0.unwrap_err().contains("disabled in client configuration"),
             "TCP port {port} must pass range checks despite sharing the UDP range");
     }
 
@@ -203,7 +221,7 @@ async fn snapshot_conflicts_are_rejected_before_probing() {
         "local_address": "169.254.80.1", "local_answered": "Answered", "remote_response": "Answered",
         "mtu": 1420, "endpoint_ipv6": false, "fec": false, "faketcp": false, "created_at": 0, "updated_at": 0,
     })).unwrap());
-    assert!(memory.reconcile_openvpn(&overlap).await.unwrap_err().contains("WireGuard pair"));
+    assert!(memory.reconcile_openvpn(&overlap).await.0.unwrap_err().contains("WireGuard pair"));
     assert!(ids(&memory).await.is_empty());
 }
 
@@ -216,7 +234,7 @@ async fn invalid_controller_info_is_rejected_and_replaces_active_tunnel() {
     invalid.peer_address = Ipv4Addr::new(169, 254, 80, 7);
     let topology = snapshot(vec![invalid]);
     memory.remove_stale_openvpn(&topology).await.unwrap();
-    assert!(memory.reconcile_openvpn(&topology).await.unwrap_err().contains("/31"));
+    assert!(memory.reconcile_openvpn(&topology).await.0.unwrap_err().contains("/31"));
     assert!(ids(&memory).await.is_empty());
 }
 
